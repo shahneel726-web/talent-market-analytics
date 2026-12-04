@@ -15,6 +15,51 @@ import sqlite3
 from typing import Any, Iterable
 
 
+PUBLIC_JOBS_COLUMNS = (
+    "id", "job_title", "company", "description",
+    "skills_required", "skills_preferred",
+    "experience_min", "experience_max", "experience",
+    "location", "country", "work_mode", "is_remote",
+    "job_type", "role_category", "status",
+    "salary", "salary_min", "salary_max", "salary_currency", "salary_period",
+    "posted_at", "source_board",
+    "basic_qualifications", "preferred_qualifications", "key_responsibilities",
+    "extraction", "job_url", "apply_url",
+)
+
+_PUBLIC_THIN = "(nullif(EXCLUDED.description, '') IS NULL AND nullif(jobs.description, '') IS NOT NULL)"
+
+PUBLIC_JOBS_CONFLICT = f"""
+ON CONFLICT (id) DO UPDATE SET
+  job_title=EXCLUDED.job_title,
+  company=EXCLUDED.company,
+  location=EXCLUDED.location,
+  country=EXCLUDED.country,
+  source_board=EXCLUDED.source_board,
+  role_category=coalesce(EXCLUDED.role_category, jobs.role_category),
+  work_mode=CASE WHEN {_PUBLIC_THIN} THEN coalesce(nullif(EXCLUDED.work_mode, ''), jobs.work_mode) ELSE EXCLUDED.work_mode END,
+  is_remote=CASE WHEN {_PUBLIC_THIN} THEN coalesce(EXCLUDED.is_remote, jobs.is_remote) ELSE EXCLUDED.is_remote END,
+  job_type=CASE WHEN {_PUBLIC_THIN} THEN coalesce(nullif(EXCLUDED.job_type, ''), jobs.job_type) ELSE EXCLUDED.job_type END,
+  posted_at=LEAST(jobs.posted_at, EXCLUDED.posted_at),
+  description=CASE WHEN {_PUBLIC_THIN} THEN jobs.description ELSE EXCLUDED.description END,
+  extraction=CASE WHEN {_PUBLIC_THIN} THEN jobs.extraction ELSE EXCLUDED.extraction END,
+  skills_required=CASE WHEN {_PUBLIC_THIN} THEN jobs.skills_required ELSE EXCLUDED.skills_required END,
+  skills_preferred=CASE WHEN {_PUBLIC_THIN} THEN jobs.skills_preferred ELSE EXCLUDED.skills_preferred END,
+  experience_min=CASE WHEN {_PUBLIC_THIN} THEN jobs.experience_min ELSE EXCLUDED.experience_min END,
+  experience_max=CASE WHEN {_PUBLIC_THIN} THEN jobs.experience_max ELSE EXCLUDED.experience_max END,
+  experience=CASE WHEN {_PUBLIC_THIN} THEN jobs.experience ELSE EXCLUDED.experience END,
+  salary=CASE WHEN {_PUBLIC_THIN} THEN jobs.salary ELSE EXCLUDED.salary END,
+  salary_min=CASE WHEN {_PUBLIC_THIN} THEN jobs.salary_min ELSE EXCLUDED.salary_min END,
+  salary_max=CASE WHEN {_PUBLIC_THIN} THEN jobs.salary_max ELSE EXCLUDED.salary_max END,
+  salary_currency=CASE WHEN {_PUBLIC_THIN} THEN jobs.salary_currency ELSE EXCLUDED.salary_currency END,
+  salary_period=CASE WHEN {_PUBLIC_THIN} THEN jobs.salary_period ELSE EXCLUDED.salary_period END,
+  job_url=EXCLUDED.job_url,
+  apply_url=EXCLUDED.apply_url,
+  status='active',
+  updated_at=now(),
+  last_seen_at=now()
+"""
+
 CATALOG_COLUMNS = (
     "catalog_key", "source_project", "source_job_id", "job_title", "company",
     "location", "country", "posted_at", "first_seen_at", "source_board",
@@ -175,6 +220,84 @@ def transform(row: dict[str, Any], source: str) -> tuple[dict[str, Any], dict[st
     return card, detail
 
 
+def transform_public_job(row: dict[str, Any], source: str) -> dict[str, Any]:
+    platform = text(row.get("platform")).lower() or "direct"
+    raw_id = text(row.get("job_id"))
+    source_id = f"{platform}:{raw_id}"
+    key = f"{source}:{source_id}"
+    work_mode = text(row.get("work_mode")) or None
+    is_remote_raw = row.get("is_remote")
+    is_remote = bool(is_remote_raw) if is_remote_raw not in (None, "") else (
+        work_mode.lower() == "remote" if work_mode else False
+    )
+    required = string_list(row.get("skills_required") or row.get("skills"))
+    preferred = string_list(row.get("skills_preferred"))
+    extraction = {
+        "department": text(row.get("department")) or None,
+        "office": text(row.get("office")) or None,
+        "education": text(row.get("education")) or None,
+        "reports_to": text(row.get("reports_to")) or None,
+        "h1b_status": text(row.get("h1b_status")) or None,
+        "visa_sponsorship_status": text(row.get("visa_sponsorship_status")) or None,
+        "harvest_enriched": bool(row.get("is_enriched")),
+    }
+    extraction = {k: v for k, v in extraction.items() if v is not None}
+    return {
+        "id": key,
+        "job_title": text(row.get("title")) or "Untitled role",
+        "company": text(row.get("company_name") or row.get("company_slug")) or None,
+        "description": text(row.get("content")),
+        "skills_required": required,
+        "skills_preferred": preferred,
+        "experience_min": number(row.get("experience_min")),
+        "experience_max": number(row.get("experience_max")),
+        "experience": text(row.get("experience")) or None,
+        "location": text(row.get("location")) or None,
+        "country": "United States" if row.get("is_us") else (text(row.get("country")) or None),
+        "work_mode": work_mode,
+        "is_remote": is_remote,
+        "job_type": text(row.get("employment_type")) or None,
+        "role_category": text(row.get("department")) or None,
+        "status": "active",
+        "salary": text(row.get("salary")) or None,
+        "salary_min": number(row.get("salary_min")),
+        "salary_max": number(row.get("salary_max")),
+        "salary_currency": text(row.get("salary_currency")) or None,
+        "salary_period": text(row.get("salary_period")) or None,
+        "posted_at": timestamp(row.get("posted_at")),
+        "source_board": platform,
+        "basic_qualifications": None,
+        "preferred_qualifications": None,
+        "key_responsibilities": None,
+        "extraction": extraction or None,
+        "job_url": text(row.get("apply_url")) or None,
+        "apply_url": text(row.get("apply_url")) or None,
+    }
+
+
+def bulk_upsert_public_jobs(connection, rows: Iterable[dict[str, Any]]) -> None:
+    from psycopg.types.json import Jsonb
+
+    values = list(rows)
+    if not values:
+        return
+    placeholders = "(" + ",".join(["%s"] * len(PUBLIC_JOBS_COLUMNS)) + ",now())"
+    statement = (
+        f"INSERT INTO public.jobs ({', '.join(PUBLIC_JOBS_COLUMNS)}, last_seen_at) VALUES "
+        + ",".join([placeholders] * len(values))
+        + " "
+        + PUBLIC_JOBS_CONFLICT
+    )
+    parameters: list[Any] = []
+    json_fields = {"extraction", "skills_required", "skills_preferred"}
+    for row in values:
+        parameters.extend(
+            Jsonb(row[col]) if col in json_fields and row[col] is not None else row[col]
+            for col in PUBLIC_JOBS_COLUMNS
+        )
+    connection.execute(statement, parameters)
+
+
 def bulk_upsert(connection, table: str, columns: tuple[str, ...],
                 rows: Iterable[dict[str, Any]], conflict: str) -> None:
     from psycopg.types.json import Jsonb
@@ -271,9 +394,12 @@ def main() -> int:
     parser.add_argument("--retention-days", type=int, default=30)
     parser.add_argument("--max-catalog-rows", type=int, default=450_000)
     args = parser.parse_args()
-    url = os.environ.get("JOB_CATALOG_DATABASE_URL", "").strip()
+    url = (
+        os.environ.get("NEON_DATABASE_URL", "").strip()
+        or os.environ.get("JOB_CATALOG_DATABASE_URL", "").strip()
+    )
     if not url:
-        raise SystemExit("JOB_CATALOG_DATABASE_URL is required")
+        raise SystemExit("NEON_DATABASE_URL or JOB_CATALOG_DATABASE_URL is required")
     if not os.path.exists(args.db):
         raise SystemExit(f"Harvest database not found: {args.db}")
 
@@ -284,38 +410,58 @@ def main() -> int:
     source.row_factory = sqlite3.Row
     target = psycopg.connect(url, row_factory=dict_row)
     try:
-        required = target.execute(
-            "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' "
-            "AND table_name IN ('job_catalog','job_details')"
-        ).fetchone()["count"]
-        if required != 2:
-            raise RuntimeError("Neon job_catalog/job_details schema is missing")
-        cleanup = prune(target, args.retention_days, args.max_catalog_rows)
+        tables = {
+            row["table_name"]
+            for row in target.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema='public' "
+                "AND table_name IN ('jobs','job_catalog','job_details')"
+            ).fetchall()
+        }
+        has_public_jobs = "jobs" in tables
+        has_catalog = {"job_catalog", "job_details"}.issubset(tables)
+        if not has_public_jobs and not has_catalog:
+            raise RuntimeError("Neon public.jobs or job_catalog/job_details schema is missing")
+
+        cleanup = prune(target, args.retention_days, args.max_catalog_rows) if has_catalog else {}
         total = inserted = duplicates = 0
         cursor = source.execute("SELECT * FROM live_jobs ORDER BY job_id")
         while True:
             raw_rows = cursor.fetchmany(args.batch_size)
             if not raw_rows:
                 break
-            transformed = [transform(dict(row), args.source_project) for row in raw_rows]
-            cards = [item[0] for item in transformed]
-            details = [item[1] for item in transformed]
-            cards, details, skipped = new_or_owned_cards(target, cards, details)
-            bulk_upsert(target, "job_catalog", CATALOG_COLUMNS, cards, CATALOG_CONFLICT)
-            bulk_upsert(target, "job_details", DETAIL_COLUMNS, details, DETAIL_CONFLICT)
+            row_dicts = [dict(row) for row in raw_rows]
+            if has_public_jobs:
+                public_rows = [transform_public_job(row, args.source_project) for row in row_dicts]
+                bulk_upsert_public_jobs(target, public_rows)
+                if not has_catalog:
+                    inserted += len(public_rows)
+            if has_catalog:
+                transformed = [transform(row, args.source_project) for row in row_dicts]
+                cards = [item[0] for item in transformed]
+                details = [item[1] for item in transformed]
+                cards, details, skipped = new_or_owned_cards(target, cards, details)
+                bulk_upsert(target, "job_catalog", CATALOG_COLUMNS, cards, CATALOG_CONFLICT)
+                bulk_upsert(target, "job_details", DETAIL_COLUMNS, details, DETAIL_CONFLICT)
+                inserted += len(cards)
+                duplicates += skipped
             target.commit()
             total += len(raw_rows)
-            inserted += len(cards)
-            duplicates += skipped
-            if inserted and inserted % 10_000 < len(cards):
-                cleanup["overflow"] += prune_overflow(target, args.max_catalog_rows)
+            if has_catalog and inserted and inserted % 10_000 < args.batch_size:
+                cleanup["overflow"] = cleanup.get("overflow", 0) + prune_overflow(target, args.max_catalog_rows)
             print(json.dumps({"processed": total, "written": inserted,
                               "duplicates_skipped": duplicates}), flush=True)
-        final_cleanup = prune(target, args.retention_days, args.max_catalog_rows)
-        stats = target.execute(
-            "SELECT count(*) AS catalog_rows, pg_database_size(current_database()) AS database_bytes "
-            "FROM public.job_catalog"
-        ).fetchone()
+        final_cleanup = prune(target, args.retention_days, args.max_catalog_rows) if has_catalog else {}
+        stats: dict[str, Any] = dict(target.execute(
+            "SELECT pg_database_size(current_database()) AS database_bytes"
+        ).fetchone())
+        if has_catalog:
+            stats["catalog_rows"] = target.execute(
+                "SELECT count(*) AS total FROM public.job_catalog"
+            ).fetchone()["total"]
+        if has_public_jobs:
+            stats["public_jobs_rows"] = target.execute(
+                "SELECT count(*) AS total FROM public.jobs"
+            ).fetchone()["total"]
         report = {"harvest_rows": total, "upserted": inserted,
                   "duplicates_skipped": duplicates, "cleanup_before": cleanup,
                   "cleanup_after": final_cleanup,
@@ -326,10 +472,13 @@ def main() -> int:
             with open(summary, "a", encoding="utf-8") as handle:
                 handle.write("\n### Neon catalog sync\n\n")
                 handle.write(f"- Harvest rows upserted: **{inserted:,}**\n")
-                removed = sum(cleanup.values()) + sum(final_cleanup.values())
-                handle.write(f"- Existing duplicates skipped: **{duplicates:,}**\n")
-                handle.write(f"- Old/inactive rows pruned: **{removed:,}**\n")
-                handle.write(f"- Catalog rows after sync: **{stats['catalog_rows']:,}**\n")
+                if has_catalog:
+                    removed = sum(cleanup.values()) + sum(final_cleanup.values())
+                    handle.write(f"- Existing duplicates skipped: **{duplicates:,}**\n")
+                    handle.write(f"- Old/inactive rows pruned: **{removed:,}**\n")
+                    handle.write(f"- Catalog rows after sync: **{stats['catalog_rows']:,}**\n")
+                if has_public_jobs:
+                    handle.write(f"- Portal `public.jobs` rows after sync: **{stats['public_jobs_rows']:,}**\n")
         return 0
     finally:
         source.close()

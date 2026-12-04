@@ -249,15 +249,15 @@ jobs:
           SOURCE="${{ github.event.inputs.company_source || 'exports/us_companies_by_ats_master.csv' }}"
           CUSTOM="${{ github.event.inputs.custom_input_path }}"
           SLUG="${{ github.event.inputs.single_slug }}"
-          LIMIT="${{ github.event.inputs.limit || '500' }}"
+          LIMIT="${{ github.event.inputs.limit || '0' }}"
           OFFSET="${{ github.event.inputs.offset || '0' }}"
-          DAYS="${{ github.event.inputs.posted_within_days || '0' }}"
+          DAYS="${{ github.event.inputs.posted_within_days || '1' }}"
           KEYWORD="${{ github.event.inputs.title_keyword }}"
           CONCURRENCY="${{ github.event.inputs.concurrency || '80' }}"
           ONLY_US="${{ github.event.inputs.only_us }}"
           TARGET_COUNTRY="${{ github.event.inputs.target_country || 'us' }}"
           FULL_CONTENT="${{ github.event.inputs.full_content }}"
-          ENRICH="${{ github.event.inputs.enrich_jobs }}"
+          ENRICH="${{ github.event_name == 'schedule' && 'true' || github.event.inputs.enrich_jobs }}"
 
           INPUT_FILE="$SOURCE"
           if [ "$SOURCE" = "custom" ] && [ -n "$CUSTOM" ]; then
@@ -350,18 +350,19 @@ jobs:
           python extract_live_jobs.py --merge-dbs "./shards/*.db" --output-db live_jobs.db --export-csv live_jobs.csv --country "$TARGET_COUNTRY"
 
       - name: Deep JD Enrichment Post-Processing
-        if: ${{ github.event.inputs.enrich_jobs == 'true' || github.event.inputs.full_content == 'true' }}
+        if: ${{ github.event_name == 'schedule' || github.event.inputs.enrich_jobs == 'true' || github.event.inputs.full_content == 'true' }}
         run: |
           echo "Running Deep JD Enrichment on merged database..."
           python enrich_jobs.py --db live_jobs.db --export-csv live_jobs.csv
 
       - name: Sync Postings to Neon Job Catalog
-        if: ${{ github.event.inputs.sync_to_neon == 'true' }}
+        if: ${{ github.event_name == 'schedule' || github.event.inputs.sync_to_neon == 'true' }}
         env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           JOB_CATALOG_DATABASE_URL: ${{ secrets.JOB_CATALOG_DATABASE_URL }}
         run: |
-          if [ -z "$JOB_CATALOG_DATABASE_URL" ]; then
-            echo "JOB_CATALOG_DATABASE_URL secret is not configured; skipping Neon sync."
+          if [ -z "$NEON_DATABASE_URL" ] && [ -z "$JOB_CATALOG_DATABASE_URL" ]; then
+            echo "Neither NEON_DATABASE_URL nor JOB_CATALOG_DATABASE_URL secret is configured; skipping Neon sync."
             exit 0
           fi
           python sync_to_neon.py \
@@ -514,7 +515,7 @@ jobs:
           retention-days: 7
 
       - name: Commit and Push Results to Repository
-        if: ${{ github.event.inputs.commit_to_git == 'true' }}
+        if: ${{ github.event_name == 'schedule' || github.event.inputs.commit_to_git == 'true' }}
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
