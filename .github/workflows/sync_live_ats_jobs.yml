@@ -532,7 +532,7 @@ jobs:
             echo "⚠️ File exceeds 95MB limit for GitHub git push! Compressing to live_jobs.csv.gz..."
             gzip -9 -c live_jobs.csv > live_jobs.csv.gz
             rm live_jobs.csv
-            git add live_jobs.csv.gz
+            git add -f live_jobs.csv.gz
           else
             git add live_jobs.csv
           fi
