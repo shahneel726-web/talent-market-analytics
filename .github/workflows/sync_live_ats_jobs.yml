@@ -159,9 +159,9 @@ on:
         type: boolean
         default: false
 
-  # Daily automated sync at 06:00 UTC (11:30 AM IST) - 100% Free on Public Repo
+  # Automated sync twice daily at 06:00 & 18:00 UTC (11:30 AM & 11:30 PM IST)
   schedule:
-    - cron: '0 6 * * *'
+    - cron: '0 6,18 * * *'
 
 permissions:
   contents: write
@@ -253,7 +253,7 @@ jobs:
           OFFSET="${{ github.event.inputs.offset || '0' }}"
           DAYS="${{ github.event.inputs.posted_within_days || '1' }}"
           KEYWORD="${{ github.event.inputs.title_keyword }}"
-          CONCURRENCY="${{ github.event.inputs.concurrency || '80' }}"
+          CONCURRENCY="${{ github.event.inputs.concurrency || '60' }}"
           ONLY_US="${{ github.event.inputs.only_us }}"
           TARGET_COUNTRY="${{ github.event.inputs.target_country || 'us' }}"
           FULL_CONTENT="${{ github.event.inputs.full_content }}"
@@ -515,7 +515,7 @@ jobs:
           retention-days: 7
 
       - name: Commit and Push Results to Repository
-        if: ${{ github.event_name == 'schedule' || github.event.inputs.commit_to_git == 'true' }}
+        if: ${{ github.event.inputs.commit_to_git == 'true' }}
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"

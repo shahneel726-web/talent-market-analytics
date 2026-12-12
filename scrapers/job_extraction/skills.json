@@ -276,9 +276,46 @@
   "Reinforcement Learning": [],
   "MLOps": [],
   "LangChain": [],
+  "LangGraph": [],
+  "LlamaIndex": [],
   "Retrieval-Augmented Generation": [
     "RAG"
   ],
+  "Generative AI": [
+    "GenAI",
+    "Gen AI"
+  ],
+  "AI Agents": [
+    "Agentic AI"
+  ],
+  "OpenAI": [],
+  "Anthropic": [
+    "Claude"
+  ],
+  "Gemini": [],
+  "Hugging Face": [
+    "HuggingFace"
+  ],
+  "Vector Databases": [
+    "Vector DB",
+    "Pinecone",
+    "Qdrant",
+    "ChromaDB",
+    "Weaviate",
+    "pgvector"
+  ],
+  "Scikit-learn": [
+    "sklearn"
+  ],
+  "n8n": [],
+  "Zapier": [],
+  "UiPath": [],
+  "RPA": [
+    "Robotic Process Automation"
+  ],
+  "ETL": [],
+  "ELT": [],
+  "EDI": [],
   "English": [],
   "Spanish": [],
   "French": [],
