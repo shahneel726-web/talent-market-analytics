@@ -337,6 +337,56 @@ def new_or_owned_cards(connection, cards: list[dict[str, Any]],
             len(cards) - len(keep_indexes))
 
 
+def prune_public_jobs(connection, retention_days: int, max_rows: int) -> dict[str, int]:
+    """Prune expired/old public.jobs rows without deleting user-saved/applied jobs."""
+    has_recs = connection.execute(
+        "SELECT to_regclass('public.user_job_recommendations') IS NOT NULL AS ok"
+    ).fetchone()["ok"]
+    protected_sql = (
+        "SELECT job_id FROM public.user_job_recommendations "
+        "WHERE status IN ('saved', 'applied')"
+    ) if has_recs else "SELECT NULL::text WHERE false"
+
+    inactive = connection.execute(
+        f"DELETE FROM public.jobs WHERE lower(coalesce(status,'active')) "
+        f"IN ('expired','deleted','closed') AND id NOT IN ({protected_sql}) RETURNING id"
+    ).rowcount
+    old = connection.execute(
+        f"DELETE FROM public.jobs WHERE "
+        f"coalesce(posted_at, last_seen_at, updated_at) < "
+        f"now() - make_interval(days => %s) AND id NOT IN ({protected_sql}) RETURNING id",
+        (retention_days,),
+    ).rowcount
+    overflow = 0
+    if max_rows > 0:
+        total = connection.execute("SELECT count(*) AS total FROM public.jobs").fetchone()["total"]
+        excess = max(0, total - max_rows)
+        if excess:
+            overflow = connection.execute(
+                f"DELETE FROM public.jobs WHERE id IN ("
+                f"SELECT id FROM public.jobs WHERE id NOT IN ({protected_sql}) "
+                f"ORDER BY coalesce(posted_at, last_seen_at, updated_at) ASC NULLS FIRST "
+                f"LIMIT %s) RETURNING id",
+                (excess,),
+            ).rowcount
+    if has_recs:
+        connection.execute(
+            "DELETE FROM public.user_job_recommendations r "
+            "WHERE r.status NOT IN ('saved', 'applied') "
+            "AND NOT EXISTS (SELECT 1 FROM public.jobs j WHERE j.id = r.job_id)"
+        )
+    has_queue = connection.execute(
+        "SELECT to_regclass('public.matching_job_queue') IS NOT NULL AS ok"
+    ).fetchone()["ok"]
+    if has_queue:
+        connection.execute(
+            "DELETE FROM public.matching_job_queue "
+            "WHERE coalesce(updated_at, created_at) < now() - interval '7 days'"
+        )
+    connection.commit()
+    return {"inactive": inactive, "older_than_retention": old, "overflow": overflow}
+
+
 def prune(connection, retention_days: int, max_rows: int) -> dict[str, int]:
     """Reclaim reusable pages without touching posts, profiles, or applications."""
     inactive = connection.execute(
@@ -393,6 +443,7 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=500)
     parser.add_argument("--retention-days", type=int, default=30)
     parser.add_argument("--max-catalog-rows", type=int, default=450_000)
+    parser.add_argument("--max-public-jobs-rows", type=int, default=200_000)
     args = parser.parse_args()
     url = (
         os.environ.get("NEON_DATABASE_URL", "").strip()
@@ -423,6 +474,10 @@ def main() -> int:
             raise RuntimeError("Neon public.jobs or job_catalog/job_details schema is missing")
 
         cleanup = prune(target, args.retention_days, args.max_catalog_rows) if has_catalog else {}
+        if has_public_jobs:
+            public_cleanup = prune_public_jobs(target, args.retention_days, args.max_public_jobs_rows)
+            for k, v in public_cleanup.items():
+                cleanup[f"public_{k}"] = v
         total = inserted = duplicates = 0
         cursor = source.execute("SELECT * FROM live_jobs ORDER BY job_id")
         while True:
@@ -451,6 +506,10 @@ def main() -> int:
             print(json.dumps({"processed": total, "written": inserted,
                               "duplicates_skipped": duplicates}), flush=True)
         final_cleanup = prune(target, args.retention_days, args.max_catalog_rows) if has_catalog else {}
+        if has_public_jobs:
+            public_final = prune_public_jobs(target, args.retention_days, args.max_public_jobs_rows)
+            for k, v in public_final.items():
+                final_cleanup[f"public_{k}"] = v
         stats: dict[str, Any] = dict(target.execute(
             "SELECT pg_database_size(current_database()) AS database_bytes"
         ).fetchone())
