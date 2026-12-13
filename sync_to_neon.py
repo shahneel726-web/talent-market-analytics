@@ -337,24 +337,26 @@ def new_or_owned_cards(connection, cards: list[dict[str, Any]],
             len(cards) - len(keep_indexes))
 
 
-def prune_public_jobs(connection, retention_days: int, max_rows: int) -> dict[str, int]:
-    """Prune expired/old public.jobs rows without deleting user-saved/applied jobs."""
-    has_recs = connection.execute(
-        "SELECT to_regclass('public.user_job_recommendations') IS NOT NULL AS ok"
-    ).fetchone()["ok"]
-    protected_sql = (
-        "SELECT job_id FROM public.user_job_recommendations "
-        "WHERE status IN ('saved', 'applied')"
-    ) if has_recs else "SELECT NULL::text WHERE false"
+def require_jobs_database(connection) -> None:
+    private = connection.execute(
+        """SELECT to_regnamespace('app_private') IS NOT NULL
+            OR to_regclass('public.candidate_profiles') IS NOT NULL
+            OR to_regclass('public.candidate_profile_drafts') IS NOT NULL
+            OR to_regclass('public.user_job_recommendations') IS NOT NULL AS present"""
+    ).fetchone()["present"]
+    if private:
+        raise RuntimeError("Neon sync requires a jobs-only database. The configured database contains user storage.")
 
+
+def prune_public_jobs(connection, retention_days: int, max_rows: int) -> dict[str, int]:
+    """Prune expired and old rows in the jobs-only database."""
     inactive = connection.execute(
-        f"DELETE FROM public.jobs WHERE lower(coalesce(status,'active')) "
-        f"IN ('expired','deleted','closed') AND id NOT IN ({protected_sql}) RETURNING id"
+        "DELETE FROM public.jobs WHERE lower(coalesce(status,'active')) "
+        "IN ('expired','deleted','closed')"
     ).rowcount
     old = connection.execute(
-        f"DELETE FROM public.jobs WHERE "
-        f"coalesce(posted_at, last_seen_at, updated_at) < "
-        f"now() - make_interval(days => %s) AND id NOT IN ({protected_sql}) RETURNING id",
+        "DELETE FROM public.jobs WHERE coalesce(posted_at, last_seen_at, updated_at) < "
+        "now() - make_interval(days => %s)",
         (retention_days,),
     ).rowcount
     overflow = 0
@@ -363,18 +365,12 @@ def prune_public_jobs(connection, retention_days: int, max_rows: int) -> dict[st
         excess = max(0, total - max_rows)
         if excess:
             overflow = connection.execute(
-                f"DELETE FROM public.jobs WHERE id IN ("
-                f"SELECT id FROM public.jobs WHERE id NOT IN ({protected_sql}) "
-                f"ORDER BY coalesce(posted_at, last_seen_at, updated_at) ASC NULLS FIRST "
-                f"LIMIT %s) RETURNING id",
+                "DELETE FROM public.jobs WHERE id IN ("
+                "SELECT id FROM public.jobs "
+                "ORDER BY coalesce(posted_at, last_seen_at, updated_at) ASC NULLS FIRST, id "
+                "LIMIT %s)",
                 (excess,),
             ).rowcount
-    if has_recs:
-        connection.execute(
-            "DELETE FROM public.user_job_recommendations r "
-            "WHERE r.status NOT IN ('saved', 'applied') "
-            "AND NOT EXISTS (SELECT 1 FROM public.jobs j WHERE j.id = r.job_id)"
-        )
     has_queue = connection.execute(
         "SELECT to_regclass('public.matching_job_queue') IS NOT NULL AS ok"
     ).fetchone()["ok"]
@@ -461,6 +457,7 @@ def main() -> int:
     source.row_factory = sqlite3.Row
     target = psycopg.connect(url, row_factory=dict_row)
     try:
+        require_jobs_database(target)
         tables = {
             row["table_name"]
             for row in target.execute(
