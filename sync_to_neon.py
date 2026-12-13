@@ -507,6 +507,15 @@ def main() -> int:
             public_final = prune_public_jobs(target, args.retention_days, args.max_public_jobs_rows)
             for k, v in public_final.items():
                 final_cleanup[f"public_{k}"] = v
+            has_state = target.execute(
+                "SELECT to_regclass('public.matching_state') IS NOT NULL AS ok"
+            ).fetchone()["ok"]
+            if has_state:
+                target.execute(
+                    "UPDATE public.matching_state SET generation = generation + 1, "
+                    "updated_at = now() WHERE singleton = true"
+                )
+                target.commit()
         stats: dict[str, Any] = dict(target.execute(
             "SELECT pg_database_size(current_database()) AS database_bytes"
         ).fetchone())
