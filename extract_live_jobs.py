@@ -530,6 +530,115 @@ class AsyncHTTPClient:
         return 0, None
 
 
+_GARBAGE_COMPANY_RE = re.compile(
+    r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|[0-9a-f]{6,}"
+    r"|[a-z]{2,4}\d{3,}[a-z0-9]*"
+    r"|\d{5,})$",
+    re.I,
+)
+_ORG_SENTENCE_RE = re.compile(
+    r"(?:^|[.!?]\s+)(?:At\s+|Join\s+)?([A-Z][A-Za-z0-9&'.,\- ]{1,55}?)\s+"
+    r"(?:is\s+(?:a|an|the|one|proud|committed|looking|seeking|hiring)|provides|offers|delivers|builds|helps|serves|has\s+been|was\s+founded|strives)\b"
+)
+_GENERIC_ORG_PREFIXES = {
+    "we", "our", "this", "the", "this position", "the position", "the role",
+    "this role", "the company", "our company", "our team", "you", "candidates",
+    "job description", "position summary", "overview", "about us", "summary",
+}
+
+
+def _is_garbage_company_name(name: str) -> bool:
+    s = (name or "").strip()
+    return not s or bool(_GARBAGE_COMPANY_RE.match(s))
+
+
+def _extract_org_from_text(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    txt = html.unescape(re.sub(r"<[^>]+>", " ", raw_html))
+    txt = re.sub(r"\s+", " ", txt).strip()
+    for m in _ORG_SENTENCE_RE.finditer(txt[:1500]):
+        cand = m.group(1).strip(" ,.-:")
+        low = cand.lower()
+        if low in _GENERIC_ORG_PREFIXES or len(cand) < 2 or len(cand) > 60:
+            continue
+        if any(low.startswith(p + " ") for p in ("this ", "the ", "our ", "your ", "a ", "an ")):
+            continue
+        return cand
+    return ""
+
+
+def _paylocity_company_name(html_text: str, fallback: str) -> str:
+    m = re.search(r"<title>(.*?)</title>", html_text or "", re.I | re.S)
+    if m:
+        title = html.unescape(re.sub(r"\s+", " ", m.group(1))).strip()
+        title = re.sub(
+            r"\s*[-|–—]\s*(?:Job Opportunities|Current Openings|Careers|Open Positions|Jobs|Paylocity).*$",
+            "",
+            title,
+            flags=re.I,
+        ).strip()
+        if title and title.lower() not in {"job not found", "jobs", "careers", "job opportunities", "paylocity"} and not _is_garbage_company_name(title):
+            return title
+    return fallback
+
+
+async def _resolve_paycom_company_name(http: AsyncHTTPClient, job_url: str, fallback: str) -> str:
+    if not job_url:
+        return fallback
+    st, page = await http.get_text(job_url)
+    if st == 200 and page:
+        for jld in extract_jsonld_job_postings(page):
+            org = jld.get("hiringOrganization")
+            if isinstance(org, dict) and org.get("name"):
+                name = html.unescape(str(org["name"])).strip()
+                if name and not _is_garbage_company_name(name):
+                    return name
+    return fallback
+
+
+async def _resolve_adp_company_name(
+    http: AsyncHTTPClient, cid: str, ccid: Optional[str], first_item_id: str, first_desc: str = ""
+) -> str:
+    cl_url = f"https://workforcenow.adp.com/mascsr/default/careercenter/public/events/staffing/v1/content-links/career-center?cid={cid}&lang=en_US"
+    if ccid:
+        cl_url += f"&ccId={ccid}"
+    logo_guess = ""
+    st, cl_data = await http.get_json(cl_url)
+    if st == 200 and isinstance(cl_data, dict):
+        for link in cl_data.get("contentLinks") or []:
+            if not isinstance(link, dict):
+                continue
+            code = ((link.get("linkTypeCode") or {}).get("codeValue") or "").upper()
+            long_name = (link.get("linkTypeCode") or {}).get("longName") or ""
+            if code in ("WELCOME-TXT", "ABOUT", "HEADER-TXT") and long_name:
+                org = _extract_org_from_text(long_name)
+                if org:
+                    return org
+            if code == "IMG_LOGO" and not logo_guess:
+                sn = ((link.get("linkTypeCode") or {}).get("shortName") or "").strip()
+                stem = re.sub(r"\.[a-z0-9]{2,5}$", "", sn, flags=re.I)
+                stem = re.sub(r"(?:logo|image|banner|header|icon|img)\d*$", "", stem, flags=re.I).strip("_- ")
+                if stem and len(stem) >= 3 and not _is_garbage_company_name(stem):
+                    logo_guess = stem.replace("_", " ").replace("-", " ").title()
+
+    if first_desc:
+        org = _extract_org_from_text(first_desc)
+        if org:
+            return org
+
+    if first_item_id:
+        d_url = f"https://workforcenow.adp.com/mascsr/default/careercenter/public/events/staffing/v1/job-requisitions/{first_item_id}?cid={cid}&lang=en_US"
+        d_st, d_data = await http.get_json(d_url)
+        if d_st == 200 and isinstance(d_data, dict):
+            org = _extract_org_from_text(d_data.get("requisitionDescription") or "")
+            if org:
+                return org
+
+    return logo_guess or "ADP Employer"
+
+
 # Platform Extractors
 async def extract_greenhouse(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
     url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
@@ -1591,6 +1700,11 @@ async def extract_paycom(http: AsyncHTTPClient, slug: str, full_content: bool) -
                         "extracted_at": now_iso,
                     })
                 if extracted:
+                    if _is_garbage_company_name(company_name):
+                        resolved_name = await _resolve_paycom_company_name(http, extracted[0].get("apply_url", ""), "")
+                        if resolved_name:
+                            for rec in extracted:
+                                rec["company_name"] = resolved_name
                     return 200, extracted
 
     # 2. Legacy / fallback URL
@@ -1670,6 +1784,7 @@ async def extract_paylocity(http: AsyncHTTPClient, slug: str, full_content: bool
     url_html = f"https://recruiting.paylocity.com/recruiting/jobs/All/{slug}"
     st, html = await http.get_text(url_html)
     if st == 200 and html:
+        company_name = _paylocity_company_name(html, company_name)
         # Check window.pageData Jobs array
         m = re.search(r'"Jobs":\s*(\[.*?\])\s*,\s*"', html, re.DOTALL)
         if not m:
@@ -1766,7 +1881,13 @@ async def extract_dayforce(http: AsyncHTTPClient, slug_or_url: str, full_content
     if not tenant:
         return 0, []
 
-    company_name = tenant.replace("-", " ").title()
+    company_name = ""
+    if host and not host.lower().startswith("recruiting"):
+        sub = host.split(".")[0].strip()
+        if sub and not _is_garbage_company_name(sub):
+            company_name = sub.replace("-", " ").title()
+    if _is_garbage_company_name(company_name):
+        company_name = tenant.replace("-", " ").title()
     now_iso = datetime.now(timezone.utc).isoformat()
     extracted = []
 
@@ -1876,7 +1997,13 @@ async def extract_ukg(http: AsyncHTTPClient, slug_or_url: str, full_content: boo
     if not tenant:
         return 0, []
 
-    company_name = tenant.replace("-", " ").title()
+    company_name = ""
+    if host and not host.lower().startswith("recruiting"):
+        sub = host.split(".")[0].strip()
+        if sub and not _is_garbage_company_name(sub):
+            company_name = sub.replace("-", " ").title()
+    if _is_garbage_company_name(company_name):
+        company_name = tenant.replace("-", " ").title()
     now_iso = datetime.now(timezone.utc).isoformat()
     extracted = []
 
@@ -1934,6 +2061,13 @@ async def extract_ukg(http: AsyncHTTPClient, slug_or_url: str, full_content: boo
                     "extracted_at": now_iso,
                 })
             if extracted:
+                if _is_garbage_company_name(company_name):
+                    for o in opps[:3]:
+                        org = _extract_org_from_text(o.get("BriefDescription") or "")
+                        if org:
+                            for rec in extracted:
+                                rec["company_name"] = org
+                            break
                 return 200, extracted
 
     # Fallback to HTML scraping
@@ -2121,6 +2255,8 @@ async def extract_adp(http: AsyncHTTPClient, slug_or_url: str, full_content: boo
     items = data.get("jobRequisitions") or []
     extracted = []
     now_iso = datetime.now(timezone.utc).isoformat()
+    first_item_id = str(items[0].get("itemID") or "") if items else ""
+    company_name = await _resolve_adp_company_name(http, cid, ccid, first_item_id) if items else cid
 
     for item in items:
         item_id = str(item.get("itemID") or "")
@@ -2152,7 +2288,7 @@ async def extract_adp(http: AsyncHTTPClient, slug_or_url: str, full_content: boo
         job_rec = {
             "job_id": f"adp_{cid}_{item_id}",
             "platform": "adp",
-            "company_name": cid,
+            "company_name": company_name,
             "company_slug": cid,
             "title": title,
             "location": loc_str,
