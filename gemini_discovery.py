@@ -3627,6 +3627,10 @@ def run_self_test() -> None:
         platforms=["paycom"],
     )
     assert paycom_detail is not None and paycom_detail.slug == "ABCDEF123456"
+    assert len(resolve_target_platforms("")) == len(ATS_PLATFORMS)
+    assert resolve_target_platforms("all") == list(ATS_PLATFORMS.keys())
+    assert resolve_target_platforms("ALL") == list(ATS_PLATFORMS.keys())
+    assert resolve_target_platforms("greenhouse, lever") == ["greenhouse", "lever"]
     print("[PASS] 5. Public ATS Catalogs (69.6k Latmay + 95k CC JSONs + 110k OpenPostings) & v11.0 Regexes verified.")
     print("=" * 76)
     print("ALL SELF-TESTS PASSED SUCCESSFULLY.")
@@ -3637,13 +3641,29 @@ def run_self_test() -> None:
 # 11. CLI ENTRYPOINT
 # =============================================================================
 
+def resolve_target_platforms(raw_platforms: Optional[str]) -> List[str]:
+    """Resolve --platforms ('all', blank, or comma-separated IDs) into ATS_PLATFORMS keys."""
+    cleaned = (raw_platforms or "").strip()
+    if not cleaned or cleaned.lower() == "all":
+        return list(ATS_PLATFORMS.keys())
+    tokens = [p.strip().lower() for p in cleaned.split(",") if p.strip()]
+    if "all" in tokens:
+        return list(ATS_PLATFORMS.keys())
+    resolved = [p for p in tokens if p in ATS_PLATFORMS]
+    unknown = [p for p in tokens if p not in ATS_PLATFORMS]
+    if unknown:
+        logger.warning("Ignoring unknown --platforms values: %s", ", ".join(unknown))
+    if not resolved:
+        raise ValueError(
+            f"No valid ATS platforms matched --platforms={raw_platforms!r}. "
+            f"Valid options: 'all' or {', '.join(ATS_PLATFORMS.keys())}"
+        )
+    return resolved
+
+
 async def cmd_discover(args: argparse.Namespace) -> None:
     db = ATSDatabase(args.db)
-    platforms = (
-        [p.strip() for p in args.platforms.split(",") if p.strip() in ATS_PLATFORMS]
-        if args.platforms
-        else list(ATS_PLATFORMS.keys())
-    )
+    platforms = resolve_target_platforms(args.platforms)
     sources = {s.strip() for s in args.sources.split(",") if s.strip()}
 
     async with AsyncHTTPClient(concurrency=args.concurrency, per_host_concurrency=25, timeout=12.0, max_retries=1) as http:
@@ -3733,11 +3753,7 @@ async def cmd_verify(args: argparse.Namespace) -> None:
 
     # Select unverified or `verified_3_5yr_historical` boards and round-robin interleave
     # across all platforms in the shard so every platform gets live job-count enrichment!
-    target_pids = (
-        [p.strip() for p in args.platforms.split(",") if p.strip()]
-        if args.platforms
-        else list(ATS_PLATFORMS.keys())
-    )
+    target_pids = resolve_target_platforms(args.platforms)
     per_pid_rows: List[List[Any]] = []
     for pid in target_pids:
         pid_rows = cur.execute(
