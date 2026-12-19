@@ -625,6 +625,9 @@ def sync_sharded(db: str, source_project: str, batch_size: int) -> int:
                 handle.write("| Project | Written | New | Total rows | MB | Posted 24h | Found 24h |\n|---|---:|---:|---:|---:|---:|---:|\n")
                 for project, row in report.items():
                     handle.write(f"| {project} | {row['written']} | {row['new']} | {row['rows']} | {row['bytes']/1e6:.1f} | {row['posted_24h']} | {row['found_24h']} |\n")
+                if all(row["rows"] >= ATS_MAX_ROWS * 0.8 or row["bytes"] >= ATS_SOFT_BYTES * 0.8 for row in report.values()):
+                    handle.write("\n**Capacity warning:** all dedicated projects are approaching their storage budgets. Review archival before the next large harvest.\n")
+                    print("::warning::All ATS projects approaching publication budgets")
         return 0
 
 

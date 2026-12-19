@@ -369,6 +369,32 @@ jobs:
         run: |
           python sync_to_neon.py --db live_jobs.db --dedicated-ats-shards
 
+      - name: Verify production can read this publication
+        if: ${{ github.event_name == 'schedule' || github.event.inputs.sync_to_neon == 'true' }}
+        run: |
+          python - <<'PYVERIFY'
+          import json, os, sqlite3, time
+          import urllib.parse, urllib.request
+          with sqlite3.connect("live_jobs.db") as db:
+              expected = db.execute("SELECT count(*) FROM live_jobs").fetchone()[0]
+          run_id = os.environ["GITHUB_RUN_ID"] + ":" + os.environ["GITHUB_RUN_ATTEMPT"]
+          query = urllib.parse.urlencode({"run_id": run_id, "expected": expected})
+          url = "https://getworkin-api.onrender.com/health/jobs-publication?" + query
+          for attempt in range(4):
+              try:
+                  with urllib.request.urlopen(url, timeout=60) as response:
+                      report = json.load(response)
+                  if report["status"] == "ok" and report["verified"] == expected:
+                      print(f"Production verified {expected} postings; {report['posted_24h']} posted in 24h, {report['found_24h']} found in 24h")
+                      break
+              except (OSError, ValueError, KeyError) as error:
+                  print(f"Publication verification attempt {attempt + 1} failed: {type(error).__name__}")
+              if attempt < 3:
+                  time.sleep(15)
+          else:
+              raise SystemExit("Publication not verified by production; inspect the Neon receipts and replay if necessary")
+          PYVERIFY
+
       - name: Generate Extraction Summary
         if: always()
         run: |
