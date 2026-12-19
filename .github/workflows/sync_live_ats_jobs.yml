@@ -155,7 +155,7 @@ on:
         default: false
 
       sync_to_neon:
-        description: 'Publish verified postings to the Neon catalog'
+        description: 'Publish verified postings to designated Neon jobs projects'
         required: false
         type: boolean
         default: false
@@ -167,7 +167,7 @@ on:
 permissions:
   contents: write
 
-# Prevent concurrent catalog pruning/upserting
+# Prevent concurrent publication into the designated jobs projects
 concurrency:
   group: sync-live-ats-jobs
   cancel-in-progress: false
@@ -356,20 +356,18 @@ jobs:
           echo "Running Deep JD Enrichment on merged database..."
           python enrich_jobs.py --db live_jobs.db --export-csv live_jobs.csv
 
-      - name: Sync Postings to Neon Job Catalog
+      - name: Publish and verify postings in dedicated Neon jobs projects
         if: ${{ github.event_name == 'schedule' || github.event.inputs.sync_to_neon == 'true' }}
         env:
-          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-          JOB_CATALOG_DATABASE_URL: ${{ secrets.JOB_CATALOG_DATABASE_URL }}
+          ATS_JOBS_DATABASE_URL_9: ${{ secrets.ATS_JOBS_DATABASE_URL_9 }}
+          ATS_JOBS_DATABASE_URL_10: ${{ secrets.ATS_JOBS_DATABASE_URL_10 }}
+          ATS_JOBS_DATABASE_URL_11: ${{ secrets.ATS_JOBS_DATABASE_URL_11 }}
+          ATS_JOBS_DATABASE_URL_12: ${{ secrets.ATS_JOBS_DATABASE_URL_12 }}
+          ATS_JOBS_DATABASE_URL_13: ${{ secrets.ATS_JOBS_DATABASE_URL_13 }}
+          ATS_JOBS_DATABASE_URL_14: ${{ secrets.ATS_JOBS_DATABASE_URL_14 }}
+          ATS_JOBS_DATABASE_URL_15: ${{ secrets.ATS_JOBS_DATABASE_URL_15 }}
         run: |
-          if [ -z "$NEON_DATABASE_URL" ] && [ -z "$JOB_CATALOG_DATABASE_URL" ]; then
-            echo "Neither NEON_DATABASE_URL nor JOB_CATALOG_DATABASE_URL secret is configured; skipping Neon sync."
-            exit 0
-          fi
-          python sync_to_neon.py \
-            --db live_jobs.db \
-            --retention-days 30 \
-            --max-catalog-rows 450000
+          python sync_to_neon.py --db live_jobs.db --dedicated-ats-shards
 
       - name: Generate Extraction Summary
         if: always()
