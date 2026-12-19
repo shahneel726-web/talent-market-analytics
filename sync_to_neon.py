@@ -530,6 +530,11 @@ def sync_sharded(db: str, source_project: str, batch_size: int) -> int:
             ).fetchone()
             if not tables["jobs"] or not tables["ledger"] or tables["catalog"]:
                 raise RuntimeError(f"Project {project} is not an initialized dedicated ATS jobs database")
+            assignment = connection.execute(
+                "SELECT project_number, writer_namespace FROM public.job_project_identity"
+            ).fetchall()
+            if assignment != [{"project_number": project, "writer_namespace": "ats"}]:
+                raise RuntimeError(f"Project credential {project} does not match its declared ATS project identity")
             stats[project] = dict(connection.execute(
                 "SELECT count(*) AS rows, pg_database_size(current_database()) AS bytes FROM public.jobs"
             ).fetchone())
