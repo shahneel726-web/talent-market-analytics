@@ -462,7 +462,7 @@ def plan_shards(incoming_ids, owners, stats):
     assignments = {}
     remaining = {
         project: max(0, min(ATS_MAX_ROWS - row["rows"],
-                            (ATS_SOFT_BYTES - row["bytes"]) // max(4096, row["bytes"] // max(1, row["rows"]))))
+                            (ATS_SOFT_BYTES - row["bytes"]) // max(4096, (row["bytes"] - 10_000_000) // max(1, row["rows"]))))
         for project, row in stats.items()
     }
     new_counts = dict.fromkeys(stats, 0)
@@ -488,6 +488,8 @@ def sync_sharded(db: str, source_project: str, batch_size: int) -> int:
     from psycopg.rows import dict_row
     from psycopg.conninfo import conninfo_to_dict
 
+    if source_project != "ats-harvest":
+        raise RuntimeError("Dedicated ATS projects accept only the ats-harvest posting namespace")
     urls = {n: os.environ.get(f"ATS_JOBS_DATABASE_URL_{n}", "").strip() for n in ATS_PROJECTS}
     missing = [str(n) for n, url in urls.items() if not url]
     if missing:
