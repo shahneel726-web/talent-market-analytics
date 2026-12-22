@@ -242,6 +242,21 @@ def parse_to_iso(val: Any) -> str:
                 return dt.isoformat()
             except Exception:
                 pass
+
+        # Relative dates (e.g. Workday "Posted Today", "Posted Yesterday", "Posted 3 Days Ago", "Posted 30+ Days Ago")
+        low = s.lower()
+        today_utc = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        if re.fullmatch(r"(?:posted\s+)?(?:today|just\s+now)", low):
+            return today_utc.isoformat()
+        if re.fullmatch(r"(?:posted\s+)?yesterday", low):
+            return (today_utc - timedelta(days=1)).isoformat()
+        m_days = re.match(r"^(?:posted\s+)?(\d+)\+?\s+days?\s+ago$", low)
+        if m_days:
+            return (today_utc - timedelta(days=int(m_days.group(1)))).isoformat()
+        m_hours = re.match(r"^(?:posted\s+)?(\d+)\+?\s+hours?\s+ago$", low)
+        if m_hours:
+            return (datetime.now(timezone.utc) - timedelta(hours=int(m_hours.group(1)))).isoformat()
+
         return s
 
 
