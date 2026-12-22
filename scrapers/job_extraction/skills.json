@@ -1,14 +1,18 @@
 {
-  "Python": [],
+  "Python": [
+    "python3"
+  ],
   "Java": [],
   "C++": [],
   "C#": [],
   "Go": [
-    "Golang"
+    "Golang",
+    "go programming"
   ],
   "Rust": [],
   "JavaScript": [
-    "JS"
+    "JS",
+    "ecmascript"
   ],
   "TypeScript": [
     "TS"
@@ -23,7 +27,8 @@
     "VueJS"
   ],
   "Node.js": [
-    "NodeJS"
+    "NodeJS",
+    "node"
   ],
   "Next.js": [],
   "Django": [],
@@ -31,7 +36,8 @@
   "FastAPI": [],
   "SQL": [],
   "PostgreSQL": [
-    "Postgres"
+    "Postgres",
+    "postgre sql"
   ],
   "MySQL": [],
   "MongoDB": [],
@@ -69,7 +75,12 @@
   ],
   "Excel": [
     "Microsoft Excel",
-    "MS Excel"
+    "MS Excel",
+    "advanced excel",
+    "vlookup",
+    "pivot tables",
+    "macros",
+    "vba"
   ],
   "Power BI": [
     "Microsoft Power BI",
@@ -85,10 +96,21 @@
     "Ariba"
   ],
   "SAP": [
-    "SAP ERP"
+    "SAP ERP",
+    "SAP MM",
+    "sap ariba",
+    "ariba",
+    "SAP IBP",
+    "SAP PP",
+    "SAP SD",
+    "SAP WM",
+    "SAP EWM"
   ],
   "SAP S/4HANA": [
-    "S/4HANA"
+    "S/4HANA",
+    "SAP S4HANA",
+    "S4HANA",
+    "s 4hana"
   ],
   "Oracle ERP": [],
   "Coupa": [],
@@ -98,19 +120,64 @@
   "Workday": [],
   "Salesforce": [],
   "HubSpot": [],
-  "Strategic Sourcing": [],
+  "Strategic Sourcing": [
+    "global sourcing",
+    "sourcing strategy",
+    "sourcing"
+  ],
   "Supplier Negotiation": [],
   "Vendor Management": [],
   "Supplier Management": [],
   "Supplier Relationship Management": [
-    "SRM"
+    "SRM",
+    "supplier management",
+    "vendor management",
+    "supplier engagement",
+    "supplier performance management",
+    "spm",
+    "qbr",
+    "qbrs",
+    "supplier scorecard"
   ],
-  "Procurement": [],
+  "Procurement": [
+    "e-procurement",
+    "purchasing",
+    "source-to-pay",
+    "source to pay",
+    "s2p",
+    "direct procurement",
+    "indirect procurement"
+  ],
   "Category Management": [],
-  "Contract Negotiation": [],
-  "Supply Chain Management": [],
-  "Demand Planning": [],
-  "Inventory Management": [],
+  "Contract Negotiation": [
+    "contract negotiations",
+    "nda",
+    "msa",
+    "sow",
+    "master purchase agreement",
+    "contract terms",
+    "commercial negotiation"
+  ],
+  "Supply Chain Management": [
+    "global supply chain",
+    "supply chain",
+    "logistics",
+    "capacity planning"
+  ],
+  "Demand Planning": [
+    "mrp",
+    "material requirements planning",
+    "forecasting",
+    "clear-to-build"
+  ],
+  "Inventory Management": [
+    "inventory control",
+    "inventory readiness",
+    "cycle counts",
+    "kitting",
+    "stocking",
+    "inventory policies"
+  ],
   "Logistics": [],
   "Purchasing": [],
   "Cost Analysis": [],
@@ -126,7 +193,10 @@
   "Auditing": [],
   "Risk Management": [],
   "Compliance": [],
-  "Project Management": [],
+  "Project Management": [
+    "program management",
+    "pmp"
+  ],
   "Program Management": [],
   "Product Management": [],
   "Stakeholder Management": [],
@@ -268,7 +338,10 @@
   "Statistics": [],
   "Statistical Analysis": [],
   "A/B Testing": [],
-  "R": [],
+  "R": [
+    "r programming",
+    "rstudio"
+  ],
   "SAS": [],
   "SPSS": [],
   "Stata": [],
@@ -320,5 +393,1003 @@
   "Spanish": [],
   "French": [],
   "German": [],
-  "Mandarin": []
+  "Mandarin": [],
+  "Artificial Intelligence": [],
+  "Continuous Integration": [
+    "ci/cd",
+    "cicd"
+  ],
+  "Supplier Selection": [
+    "supplier evaluation",
+    "supplier identification",
+    "supplier development",
+    "supplier audits",
+    "new supplier development",
+    "bid negotiation"
+  ],
+  "RFx": [
+    "rfq",
+    "rfp",
+    "rfi",
+    "rfqs",
+    "rfps",
+    "rfis",
+    "request for proposal",
+    "request for quotation"
+  ],
+  "Cost Modeling": [
+    "should cost modeling",
+    "should-cost",
+    "should cost",
+    "clean-sheet",
+    "clean sheet",
+    "cost reduction",
+    "cost analysis",
+    "spend analysis",
+    "tco",
+    "total cost of ownership",
+    "ppv",
+    "purchase price variance",
+    "costed bom",
+    "cost estimator"
+  ],
+  "Bill Of Materials": [
+    "bom",
+    "boms",
+    "costed bom",
+    "engineering change order",
+    "eco",
+    "ecr"
+  ],
+  "Dfm": [
+    "design for manufacturability",
+    "dfa",
+    "design for assembly",
+    "va/ve",
+    "value analysis",
+    "value engineering",
+    "design to cost",
+    "dtc"
+  ],
+  "Npi": [
+    "new product introduction",
+    "evt",
+    "dvt",
+    "pvt"
+  ],
+  "Six Sigma": [
+    "lean six sigma",
+    "lean methodologies",
+    "kaizen",
+    "kanban",
+    "5s",
+    "vsm",
+    "value stream mapping",
+    "fmea",
+    "continuous improvement"
+  ],
+  "Oracle Ebs": [
+    "oracle",
+    "oracle erp"
+  ],
+  "ERP": [
+    "Enterprise Resource Planning"
+  ],
+  "Mechanical Engineering": [
+    "mechanical",
+    "electromechanical",
+    "machining",
+    "cnc",
+    "injection molding",
+    "sheet metal"
+  ],
+  "Electronics": [
+    "semiconductors",
+    "pcb",
+    "pcba",
+    "passive components"
+  ],
+  "Ai Procurement": [
+    "spendata",
+    "marketdojo",
+    "tealbook",
+    "ai sourcing",
+    "procurement intelligence"
+  ],
+  "Ci Cd": [],
+  "A B Testing": [],
+  "Scala": [],
+  "Elixir": [],
+  "Haskell": [],
+  "Julia": [],
+  "Perl": [],
+  "Groovy": [],
+  "Objective-C": [],
+  "Solidity": [],
+  "Assembly": [],
+  "Shell Scripting": [
+    "Shell"
+  ],
+  "SQL Server": [
+    "MSSQL",
+    "MS SQL"
+  ],
+  "Oracle DB": [
+    "Oracle Database"
+  ],
+  "MariaDB": [],
+  "Cassandra": [],
+  "ClickHouse": [],
+  "BigQuery": [
+    "Google BigQuery"
+  ],
+  "Redshift": [
+    "Amazon Redshift"
+  ],
+  "Synapse": [
+    "Azure Synapse"
+  ],
+  "Hadoop": [],
+  "Hive": [],
+  "Presto": [
+    "Trino"
+  ],
+  "Airbyte": [],
+  "Fivetran": [],
+  "Dagster": [],
+  "Prefect": [],
+  "Luigi": [],
+  "MLflow": [],
+  "Kubeflow": [],
+  "Weights & Biases": [
+    "W&B"
+  ],
+  "Ray": [],
+  "ONNX": [],
+  "CUDA": [],
+  "TensorRT": [],
+  "OpenCV": [],
+  "NLTK": [],
+  "spaCy": [],
+  "Transformers": [],
+  "vLLM": [],
+  "Ollama": [],
+  "Prompt Engineering": [],
+  "Fine-Tuning": [],
+  "Feature Engineering": [],
+  "Data Warehousing": [],
+  "Data Modeling": [],
+  "Data Governance": [],
+  "Data Pipelines": [],
+  "Data Quality": [],
+  "Data Visualization": [],
+  "Business Intelligence": [],
+  "Microservices": [],
+  "Distributed Systems": [],
+  "System Design": [],
+  "API Design": [],
+  "WebSockets": [],
+  "RabbitMQ": [],
+  "Celery": [],
+  "Nginx": [],
+  "Apache": [],
+  "Helm": [],
+  "Istio": [],
+  "Prometheus": [],
+  "Grafana": [],
+  "Datadog": [],
+  "Splunk": [],
+  "New Relic": [],
+  "PagerDuty": [],
+  "ELK Stack": [
+    "Logstash",
+    "Kibana"
+  ],
+  "CloudFormation": [],
+  "Pulumi": [],
+  "GitLab": [
+    "GitLab CI"
+  ],
+  "CircleCI": [],
+  "Buildkite": [],
+  "ArgoCD": [],
+  "SonarQube": [],
+  "Vault": [
+    "HashiCorp Vault"
+  ],
+  "IAM": [
+    "Identity and Access Management"
+  ],
+  "Zero Trust": [],
+  "SIEM": [],
+  "SOC 2": [
+    "SOC2"
+  ],
+  "SOX": [
+    "Sarbanes-Oxley"
+  ],
+  "GDPR": [],
+  "CCPA": [],
+  "PCI-DSS": [
+    "PCI DSS"
+  ],
+  "NIST": [],
+  "FedRAMP": [],
+  "ISO 27001": [],
+  "Penetration Testing": [
+    "Pen Testing",
+    "Pentesting"
+  ],
+  "Vulnerability Management": [],
+  "Threat Modeling": [],
+  "Incident Response": [],
+  "DevSecOps": [],
+  "AppSec": [
+    "Application Security"
+  ],
+  "Cloud Security": [],
+  "Network Security": [],
+  "OAuth": [],
+  "OIDC": [],
+  "SAML": [],
+  "SSO": [],
+  "Active Directory": [],
+  "Okta": [],
+  "Redux": [],
+  "Tailwind CSS": [
+    "Tailwind"
+  ],
+  "Webpack": [],
+  "Vite": [],
+  "Storybook": [],
+  "Svelte": [],
+  "Fastify": [],
+  "Express.js": [
+    "Express"
+  ],
+  "NestJS": [],
+  "ASP.NET": [],
+  "Hibernate": [],
+  "Kafka Streams": [],
+  "NumPy": [],
+  "SciPy": [],
+  "Matplotlib": [],
+  "Seaborn": [],
+  "Plotly": [],
+  "Polars": [],
+  "Microsoft Fabric": [],
+  "Tableau Server": [],
+  "Qlik": [
+    "QlikView",
+    "Qlik Sense"
+  ],
+  "Sisense": [],
+  "Metabase": [],
+  "Superset": [
+    "Apache Superset"
+  ],
+  "Domo": [],
+  "Alteryx": [],
+  "Informatica": [],
+  "Talend": [],
+  "SSIS": [],
+  "SSRS": [],
+  "IBM Watson": [],
+  "SageMaker": [
+    "Amazon SageMaker"
+  ],
+  "Vertex AI": [],
+  "Azure OpenAI": [],
+  "Bedrock": [
+    "Amazon Bedrock"
+  ],
+  "ServiceNow": [],
+  "Zendesk": [],
+  "Intercom": [],
+  "Freshdesk": [],
+  "Monday.com": [],
+  "Asana": [],
+  "Smartsheet": [],
+  "Notion": [],
+  "Airtable": [],
+  "Miro": [],
+  "Lucidchart": [],
+  "Visio": [
+    "Microsoft Visio"
+  ],
+  "SharePoint": [],
+  "Microsoft Teams": [],
+  "Power Automate": [],
+  "Power Apps": [],
+  "VBA": [],
+  "Google Workspace": [],
+  "Google Sheets": [],
+  "RFQ": [
+    "Request for Quote"
+  ],
+  "RFP": [
+    "Request for Proposal"
+  ],
+  "RFI": [
+    "Request for Information"
+  ],
+  "Procure-to-Pay": [
+    "P2P"
+  ],
+  "Order-to-Cash": [
+    "O2C"
+  ],
+  "Record-to-Report": [
+    "R2R"
+  ],
+  "Materials Management": [],
+  "MRP": [
+    "Material Requirements Planning"
+  ],
+  "MPS": [
+    "Master Production Scheduling"
+  ],
+  "S&OP": [
+    "Sales and Operations Planning"
+  ],
+  "IBP": [
+    "Integrated Business Planning"
+  ],
+  "WMS": [
+    "Warehouse Management System"
+  ],
+  "TMS": [
+    "Transportation Management System"
+  ],
+  "Jaggaer": [],
+  "Ivalua": [],
+  "Zycus": [],
+  "GEP": [
+    "GEP SMART"
+  ],
+  "Oracle Fusion": [],
+  "Microsoft Dynamics 365": [
+    "Dynamics 365",
+    "D365"
+  ],
+  "Manhattan Associates": [],
+  "Blue Yonder": [
+    "JDA"
+  ],
+  "Kinaxis": [
+    "Kinaxis RapidResponse"
+  ],
+  "Freight Brokerage": [],
+  "Customs Compliance": [],
+  "Import/Export": [
+    "Trade Compliance"
+  ],
+  "Incoterms": [],
+  "Tariff Management": [],
+  "3PL Management": [
+    "3PL"
+  ],
+  "Cold Chain": [],
+  "Last-Mile Delivery": [],
+  "Fleet Management": [],
+  "Route Optimization": [],
+  "Carrier Management": [],
+  "Lean Operations": [],
+  "Kaizen": [],
+  "5S": [],
+  "Value Stream Mapping": [],
+  "Root Cause Analysis": [],
+  "CAPA": [
+    "Corrective and Preventive Action"
+  ],
+  "SPC": [
+    "Statistical Process Control"
+  ],
+  "FMEA": [],
+  "PFMEA": [],
+  "DFMEA": [],
+  "PPAP": [],
+  "APQP": [],
+  "MSA": [
+    "Measurement System Analysis"
+  ],
+  "8D": [
+    "8D Problem Solving"
+  ],
+  "GD&T": [],
+  "IATF 16949": [],
+  "AS9100": [],
+  "ISO 13485": [],
+  "ISO 14001": [],
+  "ISO 45001": [],
+  "FDA 21 CFR Part 11": [],
+  "Supplier Quality": [
+    "SQE"
+  ],
+  "Contract Management": [
+    "CLM"
+  ],
+  "Icertis": [],
+  "DocuSign": [],
+  "Ironclad": [],
+  "Vendor Onboarding": [],
+  "Cost Reduction": [],
+  "Should-Cost Modeling": [],
+  "Total Cost of Ownership": [
+    "TCO"
+  ],
+  "Value Engineering": [],
+  "Working Capital": [],
+  "Safety Stock": [],
+  "Lead Time Reduction": [],
+  "OTIF": [],
+  "PLM": [
+    "Product Lifecycle Management"
+  ],
+  "Teamcenter": [],
+  "Windchill": [],
+  "Arena PLM": [],
+  "Siemens NX": [],
+  "Creo": [
+    "PTC Creo"
+  ],
+  "Inventor": [
+    "Autodesk Inventor"
+  ],
+  "Revit": [],
+  "Civil 3D": [],
+  "ANSYS": [],
+  "Abaqus": [],
+  "LabVIEW": [],
+  "Altium": [
+    "Altium Designer"
+  ],
+  "KiCad": [],
+  "OrCAD": [],
+  "Cadence": [],
+  "Synopsys": [],
+  "Verilog": [],
+  "SystemVerilog": [],
+  "VHDL": [],
+  "FPGA": [],
+  "ASIC": [],
+  "Embedded Systems": [],
+  "RTOS": [],
+  "FreeRTOS": [],
+  "CAN Bus": [],
+  "MQTT": [],
+  "MODBUS": [],
+  "PLC": [],
+  "SCADA": [],
+  "HMI": [],
+  "DCS": [],
+  "Robotics": [
+    "ROS",
+    "ROS2"
+  ],
+  "Mechatronics": [],
+  "HVAC": [],
+  "MEP": [],
+  "BMS": [
+    "Building Management System"
+  ],
+  "Thermodynamics": [],
+  "Fluid Mechanics": [],
+  "FEA": [],
+  "CFD": [],
+  "Injection Molding": [],
+  "Die Casting": [],
+  "Sheet Metal": [],
+  "Additive Manufacturing": [
+    "3D Printing"
+  ],
+  "Machining": [],
+  "Tooling": [],
+  "Metrology": [],
+  "CMM": [],
+  "NDT": [
+    "Non-Destructive Testing"
+  ],
+  "Semiconductor Packaging": [],
+  "Photolithography": [],
+  "Cleanroom": [],
+  "PCB Design": [],
+  "SMT": [],
+  "EHR": [
+    "Electronic Health Records"
+  ],
+  "EMR": [
+    "Electronic Medical Records"
+  ],
+  "Epic": [
+    "Epic Systems"
+  ],
+  "Cerner": [
+    "Oracle Health"
+  ],
+  "Meditech": [],
+  "Allscripts": [],
+  "Athenahealth": [],
+  "HL7": [],
+  "FHIR": [],
+  "DICOM": [],
+  "ICD-10": [],
+  "CPT Coding": [],
+  "Medical Billing": [],
+  "Medical Coding": [],
+  "Revenue Cycle Management": [
+    "RCM"
+  ],
+  "Clinical Trials": [],
+  "Clinical Operations": [],
+  "CTMS": [],
+  "EDC": [
+    "Electronic Data Capture"
+  ],
+  "Medidata Rave": [],
+  "Veeva": [
+    "Veeva Vault"
+  ],
+  "CDISC": [],
+  "SDTM": [],
+  "Pharmacovigilance": [],
+  "Drug Safety": [],
+  "Regulatory Affairs": [],
+  "FDA Submissions": [
+    "IND",
+    "NDA",
+    "BLA",
+    "510(k)"
+  ],
+  "Medical Affairs": [],
+  "Biostatistics": [],
+  "Epidemiology": [],
+  "PCR": [
+    "qPCR",
+    "RT-PCR"
+  ],
+  "ELISA": [],
+  "Flow Cytometry": [],
+  "HPLC": [],
+  "LC-MS": [],
+  "GC-MS": [],
+  "Western Blot": [],
+  "Cell Culture": [],
+  "Aseptic Technique": [],
+  "Bioprocessing": [],
+  "Sterile Manufacturing": [],
+  "Bioinformatics": [],
+  "NGS": [
+    "Next-Generation Sequencing"
+  ],
+  "CRISPR": [],
+  "Protein Purification": [],
+  "Phlebotomy": [],
+  "Triage": [],
+  "Case Management": [],
+  "Care Coordination": [],
+  "Medication Administration": [],
+  "Wound Care": [],
+  "Telemetry": [],
+  "ICU": [
+    "Critical Care"
+  ],
+  "Emergency Medicine": [],
+  "Pediatric Care": [],
+  "Behavioral Health": [],
+  "Mental Health": [],
+  "Telehealth": [],
+  "JCAHO": [
+    "Joint Commission"
+  ],
+  "CMS Compliance": [],
+  "Medicare": [],
+  "Medicaid": [],
+  "HEDIS": [],
+  "Payer Relations": [],
+  "Utilization Review": [],
+  "Health Economics": [
+    "HEOR"
+  ],
+  "Medical Writing": [],
+  "Veterinary Care": [],
+  "Dental Hygiene": [],
+  "General Ledger": [],
+  "Month-End Close": [],
+  "Year-End Close": [],
+  "Account Reconciliation": [],
+  "Accounts Payable": [],
+  "Accounts Receivable": [],
+  "Fixed Assets": [],
+  "Revenue Recognition": [
+    "ASC 606"
+  ],
+  "Lease Accounting": [
+    "ASC 842"
+  ],
+  "Consolidation": [],
+  "Multi-Entity Accounting": [],
+  "Intercompany Accounting": [],
+  "Cost Accounting": [],
+  "Tax Compliance": [],
+  "Corporate Tax": [],
+  "Transfer Pricing": [],
+  "Indirect Tax": [],
+  "VAT": [],
+  "Sales Tax": [],
+  "Internal Audit": [],
+  "External Audit": [],
+  "Treasury Management": [],
+  "Cash Flow Forecasting": [],
+  "Liquidity Management": [],
+  "FX Hedging": [],
+  "FP&A": [],
+  "Variance Analysis": [],
+  "DCF Modeling": [
+    "DCF"
+  ],
+  "LBO Modeling": [
+    "LBO"
+  ],
+  "M&A": [
+    "Mergers and Acquisitions"
+  ],
+  "Due Diligence": [],
+  "Valuation": [],
+  "Portfolio Management": [],
+  "Asset Management": [],
+  "Private Equity": [],
+  "Venture Capital": [],
+  "Credit Analysis": [],
+  "Underwriting": [],
+  "Actuarial Science": [],
+  "Derivatives": [],
+  "Fixed Income": [],
+  "Equities": [],
+  "Capital Markets": [],
+  "Bloomberg Terminal": [
+    "Bloomberg"
+  ],
+  "FactSet": [],
+  "Capital IQ": [
+    "S&P Capital IQ"
+  ],
+  "PitchBook": [],
+  "BlackLine": [],
+  "FloQast": [],
+  "Anaplan": [],
+  "Adaptive Planning": [
+    "Workday Adaptive"
+  ],
+  "Hyperion": [
+    "Oracle Hyperion"
+  ],
+  "OneStream": [],
+  "Concur": [
+    "SAP Concur"
+  ],
+  "Expensify": [],
+  "Bill.com": [],
+  "Stripe": [],
+  "Adyen": [],
+  "Plaid": [],
+  "KYC": [],
+  "AML": [
+    "Anti-Money Laundering"
+  ],
+  "OFAC": [],
+  "BSA": [],
+  "Basel III": [],
+  "CCAR": [],
+  "Stress Testing": [],
+  "Quantitative Finance": [],
+  "Monte Carlo Simulation": [],
+  "Claims Processing": [],
+  "Actuarial Modeling": [],
+  "Reinsurance": [],
+  "Property & Casualty": [],
+  "Life Insurance": [],
+  "Legal Research": [],
+  "Contract Drafting": [],
+  "Redlining": [],
+  "Corporate Governance": [],
+  "Employment Law": [],
+  "Intellectual Property": [
+    "IP Law"
+  ],
+  "Patent Prosecution": [],
+  "Privacy Law": [],
+  "Litigation": [],
+  "eDiscovery": [],
+  "Relativity": [],
+  "Westlaw": [],
+  "LexisNexis": [],
+  "ITAR": [],
+  "EAR": [],
+  "DFARS": [],
+  "FAR": [
+    "Federal Acquisition Regulation"
+  ],
+  "Government Contracting": [
+    "GovCon"
+  ],
+  "Security Clearance": [],
+  "FCPA": [],
+  "Anti-Bribery": [],
+  "Salesforce CPQ": [
+    "CPQ"
+  ],
+  "Outreach": [
+    "Outreach.io"
+  ],
+  "SalesLoft": [],
+  "Gong": [],
+  "ZoomInfo": [],
+  "Apollo": [],
+  "LinkedIn Sales Navigator": [],
+  "Enterprise Sales": [],
+  "SaaS Sales": [],
+  "Solution Selling": [],
+  "MEDDIC": [
+    "MEDDPICC"
+  ],
+  "Challenger Sale": [],
+  "Pipeline Management": [],
+  "Quota Attainment": [],
+  "Territory Management": [],
+  "Channel Partnerships": [],
+  "Alliances": [],
+  "RevOps": [
+    "Revenue Operations"
+  ],
+  "Sales Operations": [],
+  "GTM Strategy": [
+    "Go-to-Market"
+  ],
+  "Product Marketing": [],
+  "Brand Management": [],
+  "Demand Generation": [],
+  "Paid Social": [],
+  "Paid Search": [
+    "PPC"
+  ],
+  "Meta Ads": [
+    "Facebook Ads"
+  ],
+  "LinkedIn Ads": [],
+  "TikTok Ads": [],
+  "Programmatic Advertising": [],
+  "Affiliate Marketing": [],
+  "Influencer Marketing": [],
+  "Lifecycle Marketing": [],
+  "Retention Marketing": [],
+  "Conversion Rate Optimization": [
+    "CRO"
+  ],
+  "Adobe Analytics": [],
+  "Mixpanel": [],
+  "Amplitude": [],
+  "Heap": [],
+  "Segment": [],
+  "Braze": [],
+  "Klaviyo": [],
+  "Marketo": [],
+  "Pardot": [],
+  "Eloqua": [],
+  "Mailchimp": [],
+  "CRM": [],
+  "Public Relations": [],
+  "Event Marketing": [],
+  "Trade Shows": [],
+  "Market Research": [],
+  "Competitive Intelligence": [],
+  "Pricing Strategy": [],
+  "Category Design": [],
+  "Product Strategy": [],
+  "Roadmapping": [],
+  "User Stories": [],
+  "Discovery": [
+    "Product Discovery"
+  ],
+  "Wireframing": [],
+  "Sketch": [],
+  "InVision": [],
+  "Adobe XD": [],
+  "After Effects": [],
+  "Premiere Pro": [],
+  "InDesign": [],
+  "Lightroom": [],
+  "Blender": [],
+  "Maya": [],
+  "Unity": [],
+  "Unreal Engine": [],
+  "Motion Graphics": [],
+  "Video Editing": [],
+  "Typography": [],
+  "Design Systems": [],
+  "Accessibility": [
+    "WCAG"
+  ],
+  "Customer Journey Mapping": [],
+  "Onboarding": [],
+  "Churn Reduction": [],
+  "QBR": [
+    "Quarterly Business Review"
+  ],
+  "NPS": [],
+  "CSAT": [],
+  "Technical Support": [],
+  "Help Desk": [],
+  "Tier 1 Support": [],
+  "Tier 2 Support": [],
+  "Escalation Management": [],
+  "Sourcing": [],
+  "Full-Cycle Recruiting": [],
+  "Technical Recruiting": [],
+  "Executive Search": [],
+  "Boolean Search": [],
+  "Greenhouse": [],
+  "Lever": [],
+  "Ashby": [],
+  "iCIMS": [],
+  "Taleo": [],
+  "SmartRecruiters": [],
+  "BambooHR": [],
+  "Workday HCM": [],
+  "ADP": [
+    "ADP Workforce Now"
+  ],
+  "Paylocity": [],
+  "Paycom": [],
+  "UKG": [
+    "UltiPro"
+  ],
+  "Rippling": [],
+  "Gusto": [],
+  "Ceridian Dayforce": [
+    "Dayforce"
+  ],
+  "SuccessFactors": [
+    "SAP SuccessFactors"
+  ],
+  "ATS": [],
+  "Compensation & Benefits": [],
+  "Total Rewards": [],
+  "Job Evaluation": [],
+  "Equity Administration": [],
+  "FMLA": [],
+  "ADA Compliance": [],
+  "EEO Compliance": [],
+  "I-9 Compliance": [],
+  "E-Verify": [],
+  "Labor Relations": [],
+  "Collective Bargaining": [],
+  "Organizational Design": [],
+  "Performance Management": [],
+  "Succession Planning": [],
+  "People Analytics": [],
+  "DEI": [
+    "Diversity, Equity, and Inclusion"
+  ],
+  "Learning & Development": [
+    "L&D"
+  ],
+  "LMS": [
+    "Learning Management System"
+  ],
+  "Instructional Design": [],
+  "Articulate Storyline": [],
+  "Executive Assistance": [],
+  "Calendar Management": [],
+  "Travel Coordination": [],
+  "Office Management": [],
+  "Construction Management": [],
+  "Procore": [],
+  "Primavera P6": [
+    "Primavera"
+  ],
+  "Bluebeam": [
+    "Bluebeam Revu"
+  ],
+  "Microsoft Project": [
+    "MS Project"
+  ],
+  "Estimating": [],
+  "Cost Estimating": [],
+  "Scheduling": [],
+  "Blueprint Reading": [],
+  "Surveying": [],
+  "Structural Engineering": [],
+  "Geotechnical Engineering": [],
+  "Environmental Engineering": [],
+  "Water Resources": [],
+  "Stormwater": [],
+  "GIS": [
+    "ArcGIS",
+    "QGIS"
+  ],
+  "Solar Design": [
+    "PVsyst"
+  ],
+  "Battery Storage": [
+    "BESS"
+  ],
+  "Wind Energy": [],
+  "Grid Interconnection": [],
+  "Substation Design": [],
+  "Electrical Safety": [
+    "NFPA 70E"
+  ],
+  "OSHA 30": [],
+  "OSHA 10": [],
+  "Rigging": [],
+  "Millwright": [],
+  "Preventive Maintenance": [],
+  "Predictive Maintenance": [],
+  "CMMS": [
+    "Maximo",
+    "eMaint"
+  ],
+  "Electrical Troubleshooting": [],
+  "Hydraulics": [],
+  "Pneumatics": [],
+  "Calibration": [],
+  "Instrumentation": [],
+  "Refrigeration": [],
+  "EPA 608": [],
+  "Boilers": [],
+  "HazMat": [],
+  "First Aid": [],
+  "Merchandising": [],
+  "Visual Merchandising": [],
+  "Planogram": [],
+  "POS Systems": [],
+  "Store Operations": [],
+  "Loss Prevention": [],
+  "Retail Operations": [],
+  "Inventory Audits": [],
+  "Cash Handling": [],
+  "Food Safety": [],
+  "ServSafe": [],
+  "HACCP": [],
+  "Kitchen Management": [],
+  "Catering": [],
+  "Hospitality Management": [],
+  "Guest Relations": [],
+  "Property Management": [],
+  "Leasing": [],
+  "Yardi": [],
+  "RealPage": [],
+  "AppFolio": [],
+  "CSCP": [],
+  "CPIM": [],
+  "CPSM": [],
+  "SHRM-CP": [],
+  "SHRM-SCP": [],
+  "PHR": [],
+  "SPHR": [],
+  "CISM": [],
+  "CISA": [],
+  "Security+": [],
+  "CKA": [],
+  "CKAD": [],
+  "PRINCE2": [],
+  "CAPM": [],
+  "CSM": [],
+  "SAFe": [],
+  "ITIL": [],
+  "CDL": [],
+  "Series 7": [],
+  "Series 63": [],
+  "Series 65": [],
+  "Series 66": [],
+  "PE License": [],
+  "Portuguese": [],
+  "Italian": [],
+  "Japanese": [],
+  "Korean": [],
+  "Arabic": [],
+  "Hindi": [],
+  "Dutch": [],
+  "Russian": []
 }

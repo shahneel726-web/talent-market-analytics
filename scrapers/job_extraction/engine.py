@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 
-VERSION = 'jd-v8'
+VERSION = 'jd-v9'
 
 _BOUNDARY = re.compile(r'[;\n]|[.!?](?=\s|$)')
 
@@ -59,7 +59,7 @@ def requirement(text, start, end):
     return 'mentioned'
 
 
-_CURRENCY = r'(?:USD\$|CAD\$|AUD\$|US\$|CA\$|C\$|AU\$|A\$|NZ\$|SG\$|S\$|HK\$|USD|CAD|AUD|NZD|SGD|HKD|INR|GBP|EUR|CHF|JPY|AED|SAR|SEK|NOK|DKK|PLN|BRL|ZAR|[$£€₹¥])'
+_CURRENCY = r'(?:USD\s*\$|CAD\s*\$|AUD\s*\$|US\$|CA\$|C\$|AU\$|A\$|NZ\$|SG\$|S\$|HK\$|USD|CAD|AUD|NZD|SGD|HKD|INR|GBP|EUR|CHF|JPY|AED|SAR|SEK|NOK|DKK|PLN|BRL|ZAR|[$£€₹¥])'
 _NUMBER = r'\d+(?:[,.]\d+)*'
 _UNIT = r'(?:crores?|lakhs?|lacs?|LPA|Cr|k|m|l)\b'
 _MONEY = re.compile(
@@ -90,7 +90,7 @@ def currency_of(text):
     tokens = re.findall(_CURRENCY, text, re.I)
     mapping = {'USD$': 'USD', 'CAD$': 'CAD', 'AUD$': 'AUD', 'US$': 'USD', 'CA$': 'CAD', 'C$': 'CAD', 'AU$': 'AUD', 'A$': 'AUD',
                'NZ$': 'NZD', 'SG$': 'SGD', 'S$': 'SGD', 'HK$': 'HKD', '£': 'GBP', '€': 'EUR', '₹': 'INR'}
-    found = {mapping.get(t.upper(), t.upper()) for t in tokens if t not in ('$', '¥')}
+    found = {mapping.get(re.sub(r'\s+', '', t.upper()), re.sub(r'\s+', '', t.upper())) for t in tokens if t not in ('$', '¥')}
     found = {t for t in found if len(t) == 3 and t.isalpha()}
     if not found and re.search(r'\b(?:LPA|lakhs?|crores?)\b', text, re.I):
         found.add('INR')
@@ -177,7 +177,7 @@ def salary_candidates(text, field='description', source='jd'):
                 unit2 = unit1
             low = amount(g['n1'], unit1)
             high = amount(g['n2'], unit2) if g['n2'] else low
-            if g['n2'] and not unit1 and not unit2 and re.fullmatch(r'\d{1,3}', g['n1']) and re.search(r'[,\.]\d{3}$', g['n2']):
+            if g['n2'] and not unit1 and not unit2 and re.fullmatch(r'\d{1,3}', g['n1']) and re.search(r'[,\.]\d{3}$', g['n2']) and low * 1000 <= high:
                 low *= 1000
         except (InvalidOperation, ValueError):
             continue
@@ -298,7 +298,9 @@ def skill_candidates(text, field='description', source='jd'):
     for match in pattern.finditer(text):
         term = match.group()
         name = aliases[term.casefold()]
-        if name in ('Go', 'R', 'SAS') and term != name and term.lower() != 'golang':
+        if name in ('Go', 'R', 'SAS', 'C') and term != name and term.lower() != 'golang':
+            continue
+        if name == 'C' and not re.search(r'(?:/\s*C\+\+|\bprogramming\b|\blanguage\b|embedded)', text[max(0, match.start()-20):match.end()+20], re.I):
             continue
         if name == 'Go' and re.match(r'-to\b', text[match.end():], re.I):
             continue
@@ -323,15 +325,15 @@ def skill_candidates(text, field='description', source='jd'):
 
 _WORK_PATTERNS = [
     # "hybrid cloud/vehicle/app" is technology, not a work arrangement.
-    ('Hybrid', re.compile(r'\bhybrid\b(?![- ]?(?:cloud|vehicles?|cars?|apps?|applications?|mobile|electric|energy|engines?|seeds?|infrastructure|environments?|it\b|integration|architectures?|solutions?|systems?|workflows?|integrated|approach(?:es)?|models? of care|funds?|securities|instruments?|methodolog\w*|tech\w*|storage|networks?|events?|meetings?|interviews?|learning|classes|courses?))|\b(?:one|two|three|four|five|\d+)\s+(?:remote|office|on[- ]?site)\s+days?\s+(?:a|per|each)\s+week\b|\b(?:one|two|three|four|five|\d+)(?:\s*(?:-|to|or)\s*(?:one|two|three|four|five|\d+))?\s+days?\s+(?:a|per|each|every)\s+week\s+(?:in|at|from)\s+(?:the\s+|our\s+|an?\s+)?(?:[\w&.\'’-]+\s+){0,3}(?:office|studio|hq|headquarters|campus)\b|\bin[- ](?:the[- ])?office\s+(?:one|two|three|four|five|\d+)(?:\s*(?:-|to)\s*\d+)?\s+days\b|\b(?:one|two|three|four|five|\d+)\s+days?\s+(?:in[- ]office|on[- ]?site).*?(?:one|two|three|four|five|\d+)\s+days?\s+remote(?:ly)?\b', re.I)),
-    ('Onsite', re.compile(r'\b(?:on[- ]?site|in[- ]office|in[- ]person)\s+(?:role|position|job|work|schedule)\b|\b(?:work|performed|based|required to work)\s+(?:fully\s+)?(?:on[- ]?site|in[- ]office|in[- ]person)\b|\breport to (?:the )?office\b|\b(?:no|not|non)[ -]+remote\b'
+    ('Hybrid', re.compile(r'#LI[-_]Hybrid\b|\bhybrid\b(?![- ]?(?:cloud|vehicles?|cars?|apps?|applications?|mobile|electric|energy|engines?|seeds?|infrastructure|environments?|it\b|integration|architectures?|solutions?|systems?|workflows?|integrated|approach(?:es)?|models? of care|funds?|securities|instruments?|methodolog\w*|tech\w*|storage|networks?|events?|meetings?|interviews?|learning|classes|courses?))|\b(?:one|two|three|four|five|\d+)\s+(?:remote|office|on[- ]?site)\s+days?\s+(?:a|per|each)\s+week\b|\b(?:one|two|three|four|five|\d+)(?:\s*(?:-|to|or)\s*(?:one|two|three|four|five|\d+))?\s+days?\s+(?:a|per|each|every)\s+week\s+(?:in|at|from)\s+(?:the\s+|our\s+|an?\s+)?(?:[\w&.\'’-]+\s+){0,3}(?:office|studio|hq|headquarters|campus)\b|\bin[- ](?:the[- ])?office\s+(?:one|two|three|four|five|\d+)(?:\s*(?:-|to)\s*\d+)?\s+days\b|\b(?:one|two|three|four|five|\d+)\s+days?\s+(?:in[- ]office|on[- ]?site).*?(?:one|two|three|four|five|\d+)\s+days?\s+remote(?:ly)?\b', re.I)),
+    ('Onsite', re.compile(r'#LI[-_]On[-_]?site\b|(?:location|position\s+type)\s*:[^\n]{1,65}(?:[—–\-|,(]\s*)(?:on[- ]?site|in[- ]office|in[- ]person)(?=\s*(?:[,|);/\n]|full[- ]?time|part[- ]?time|mon\b|day\s+shift|$))|\bposition\s+type\s*:[^\n]{1,40}\bon[- ]?site\b|\b(?:on[- ]?site|in[- ]office|in[- ]person)\s+(?:[\w-]+\s+){0,2}(?:role|position|job|work|schedule)\b|\b(?:work|performed|based|required to work)\s+(?:fully\s+)?(?:on[- ]?site|in[- ]office|in[- ]person)\b|\breport to (?:the )?office\b|\b(?:no|not|non)[ -]+remote\b'
                           r'|\b(?:position|role|job|opportunity)s?\s+(?:is|are)\s+(?:designated\s+as\s+|considered\s+|fully\s+|100%\s+|an?\s+)?(?:on[- ]?site|in[- ]office|in[- ]person)\b'
                           r'|\b(?:performed|located|based)\s+(?:\w+\s+){0,3}(?:on[- ]?site|in[- ]office)\s+(?:at|in)\b'
                           r'|\b(?:on[- ]?site|in[- ]office)\s+(?:attendance|presence)\s+(?:is\s+)?(?:required|mandatory|expected)\b'
                           r'|\b(?:requires?|required)\s+(?:\w+\s+){0,3}(?:on[- ]?site|in[- ]office)\s+(?:attendance|presence|work)\b'
                           r'|\b(?:5|five)\s+days\s+(?:a\s+week\s+|per\s+week\s+)?in\s+(?:the|our)\s+office\b'
                           r'|\b(?:fully|100%)\s+(?:on[- ]?site|in[- ]office|in[- ]person)\b', re.I)),
-    ('Remote', re.compile(r'\b(?:fully|100%)\s+remote\b|\bremote[- ](?:first|only|friendly|eligible)\b|\bremote\s+(?:role|position|job|work|opportunity|within)\b|\b(?:work from home|WFH)\b|\bremote\s+(?:in|across|from)\s+(?:the\s+)?(?:US|U\.S\.|USA|United States|UK|Canada|Europe|EMEA|LATAM|India|country)\b|\b(?:US|U\.S\.|USA)[- ]based\s+remote\b|\b(?:this|the)\s+(?:position|role|job|opportunity)\s+(?:is|can be)\s+(?:fully\s+|100%\s+)?(?:remote|performed remotely)\b|\bwork remotely from (?:anywhere|home)\b', re.I)),
+    ('Remote', re.compile(r'#LI[-_]Remote\b|(?:location|position\s+type)\s*:[^\n]{1,65}(?:[—–\-|,(]\s*)remote(?=\s*(?:[,|);/\n]|full[- ]?time|part[- ]?time|$))|\b(?:fully|100%)\s+remote\b|\bremote[- ](?:first|only|friendly|eligible)\b|\bremote\s+(?:role|position|job|work|opportunity|within)\b|\b(?:work from home|WFH)\b|\bremote\s+(?:in|across|from)\s+(?:the\s+)?(?:US|U\.S\.|USA|United States|UK|Canada|Europe|EMEA|LATAM|India|country)\b|\b(?:US|U\.S\.|USA)[- ]based\s+remote\b|\b(?:this|the)\s+(?:position|role|job|opportunity)\s+(?:is|can be)\s+(?:fully\s+|100%\s+)?(?:remote|performed remotely)\b|\bwork remotely from (?:anywhere|home)\b', re.I)),
 ]
 
 
@@ -406,10 +408,10 @@ _TITLE_TYPE_PATTERNS = [('internship', r'\b(?:internship|intern|co-op|stagiaire|
                 ('full_time', r'\bfull[- ]time\b|\b(?:Vollzeit|temps plein|tiempo completo|jornada completa)\b'), ('temporary', r'\b(?:temporary|seasonal)\s+(?:role|position|job|employment)\b'),
                 ('contract', r'\b(?:contract|freelance)\s+(?:role|position|job|employment)\b|\b(?:fixed[- ]term|contractor)\b')]
 _DESCRIPTION_TYPE_PATTERNS = [('internship', r'\b(?:internship|co-op)\b|\bintern\s+(?:role|position|job|program)\b'),
-                ('part_time', r'\bpart[- ]time\s*,?\s*(?:(?:on[- ]?site|remote|hybrid|permanent|regular|hourly)\s*,?\s*)*(?:role|position|job|employment|schedule|opportunity|employee)\b|\b(?:role|position|job|employment)\s+(?:is\s+)?(?:a\s+)?part[- ]time\b'),
-                ('full_time', r'\bfull[- ]time\s*,?\s*(?:(?:on[- ]?site|remote|hybrid|permanent|regular|salaried|exempt)\s*,?\s*)*(?:role|position|job|opportunity|employee|hire)\b|\b(?:role|position|job|employment)\s+(?:is\s+)?(?:a\s+)?full[- ]time\b|(?:\b(?:en|contrat)\s+|\((?:H/F|F/H)\)[^\n]{0,40}?)\bCDI\b'),
-                ('temporary', r'\b(?:temporary|seasonal)\s+(?:role|position|job|employment)\b'),
-                ('contract', r'\b(?:contract|freelance|contractor|fixed[- ]term)\s+(?:role|position|job|employment)\b|(?:\b(?:en|contrat)\s+|\((?:H/F|F/H)\)[^\n]{0,40}?)\bCDD\b|\bbefristet\b'),
+                ('part_time', r'\bpermanent\s+part[- ]time\b|\bpart[- ]time\s*\||\bpart[- ]time\s*,?\s*(?:(?:on[- ]?site|remote|hybrid|permanent|regular|hourly)\s*,?\s*)*(?:role|position|job|employment|schedule|opportunity|employee|perks)\b|\b(?:role|position|job|employment)\s+(?:is\s+)?(?:a\s+)?part[- ]time\b'),
+                ('full_time', r'\bpermanent\s+full[- ]time\b|\bfull[- ]time\s*(?:perm(?:anent)?|\|)|\b(?:on[- ]?site|remote|hybrid)\s*[,/|—–-]\s*full[- ]time\b(?!\s*(?:or|/|&)\s*part)|\bfull[- ]time\s*,?\s*(?:(?:on[- ]?site|remote|hybrid|permanent|regular|salaried|exempt)\s*,?\s*)*(?:role|position|job|opportunity|employee|hire)\b|\b(?:role|position|job|employment)\s+(?:is\s+)?(?:a\s+)?full[- ]time\b|(?:\b(?:en|contrat)\s+|\((?:H/F|F/H)\)[^\n]{0,40}?)\bCDI\b'),
+                ('temporary', r'\b(?:temporary|seasonal)\s+(?:role|position|job|employment)\b|\bper\s+diem\s+(?:role|position|shift|nurse|staff)\b|\bPRN\s+(?:role|position|shift|nurse)\b'),
+                ('contract', r'\b(?:contract|freelance|contractor|fixed[- ]term)\s+(?:role|position|job|employment)\b|\bindependent\s+contractor\s*(?:\||[-–—]|role|position)\b|(?:\b(?:en|contrat)\s+|\((?:H/F|F/H)\)[^\n]{0,40}?)\bCDD\b|\bbefristet\b'),
                 ('internship', r'\b(?:stagiaire|Praktikum|Praktikant(?:in)?|Werkstudent(?:in)?|alternance|alternant(?:e)?|tirocinio)\b')]
 def employment_type(text):
     title, _, description = text.partition('\n')
@@ -445,9 +447,10 @@ _YEARS = (rf'(?P<low>{_YEARS_NUMBER})\s*(?:\(\s*\d+\s*\)\s*)?(?:(?:[-–—]|to)
 # Ages and company history are not experience requirements.
 _NOT_EXPERIENCE = re.compile(r'\s*(?:of\s+age\b|of\s+(?:college|university|school|courses?|coursework|study|studies|education)\b|old\b|or older\b|of\s+service\b|in business\b(?!\s+(?:development|analy\w+|intelligence|operations|administration|management|systems|process\w*|partner\w*|banking|finance))|of (?:history|operation)\b|warranty\b)', re.I)
 _EXPERIENCE_PATTERNS = [
-    # "5+ years of SAP experience", "3 years' experience", "2 years working with"
+    # "5+ years of SAP experience", "3 years' experience", "2 years working with", "7+ years managing programs"
     re.compile(rf'\b{_YEARS}\s+(?:(?:of\s+)?(?:[\w+#.&/-]+\s+){{0,5}}experience\b|(?:working|work)\s+(?:with|in|on)\b'
-               rf'|in\s+(?:[\w+#.-]+\s*){{1,5}}(?=[,.;\n]|$))', re.I),
+               rf'|(?:managing|leading|building|designing|developing|driving|supporting|operating|delivering|overseeing|executing|maintaining|analyzing|selling|recruiting|negotiating|implementing)\b'
+               rf'|in\s+(?:[\w+#.-]+\s*){{1,5}}(?=[,.;\n(]|$))', re.I),
     # "10+ years of semiconductor sourcing, ..." (the plus sign makes "of <field>" a requirement)
     re.compile(rf'\b(?P<low>{_YEARS_NUMBER})\s*(?P<plus>\+|\s*plus\b|\s*or more\b)\s*(?:years?|yrs?)[\'’]?\s+of\s+'
                r'(?!age\b)(?:[\w+#.&/-]+\s*){1,6}(?=[,.;\n]|$)', re.I),
@@ -523,20 +526,21 @@ def experience_candidates(text):
 _APOS = r"(?:'|’)?"
 _SECTION_VOCAB = {
     'preferred_qualifications': [
-        r'(?:preferred|desired|desirable|additional|bonus|ideal)\s+(?:qualifications?|requirements?|skills?|experience)(?:\s+and\s+skills?)?',
+        r'(?:preferred|desired|desirable|additional|bonus|ideal)\s+(?:qualifications?|requirements?|skills?|experience|expeirence)(?:\s+(?:and|&)\s+(?:skills?|experience|expeirence|qualifications?))?',
         r'nice[- ]to[- ]haves?', r'bonus(?: points)?(?: if you have)?', rf'(?:it{_APOS}s )?a plus(?: if you have)?', r'pluses',
         rf'while not required,? (?:it{_APOS}s )?(?:an? )?(?:added )?plus if you (?:also )?have', r'extra credit', r'good to have',
     ],
     'key_responsibilities': [
-        r'(?:key |main |primary |core |essential )?(?:responsibilities|duties)(?:\s+(?:and|&)\s+responsibilities)?',
-        rf'what you{_APOS}ll (?:do|be doing)(?: at [\w .&-]{{1,30}})?', r'what you will (?:do|be doing)', r'(?:the|your) role',
+        r'(?:key |main |primary |core |essential )?(?:responsibilities|duties)(?:\s+(?:and|&)\s+(?:responsibilities|duties))?',
+        r'essential\s+job\s+duties', r'about\s+this\s+role',
+        rf'what you{_APOS}ll (?:do|be doing)(?: at [^\n:]{{1,50}})?', r'what you will (?:do|be doing)', r'(?:the|your) role(?:\s+at\s+[^\n:]{1,50})?',
         r'role responsibilities', rf'(?:the )?impact you{_APOS}ll have', r'(?:the )?impact you will (?:have|make)', r'your impact',
         r'a typical day', r'day[- ]to[- ]day', r'in this role,? you will', r'job duties',
         r'essential (?:duties|functions)(?: and responsibilities)?', r'vos missions', r'ihre aufgaben', r'deine aufgaben',
         r'responsabilidades',
     ],
     'basic_qualifications': [
-        r'(?:basic|minimum|required|essential|key|core|mandatory|must[- ]have)\s+(?:qualifications?|requirements?|skills?|experience)',
+        r'(?:basic|minimum|required|essential|key|core|mandatory|must[- ]have)\s+(?:qualifications?|requirements?|skills?|experience|expeirence)(?:\s+(?:and|&)\s+(?:skills?|experience|expeirence|qualifications?))?',
         r'qualifications?', r'requirements?', r'job requirements',
         r'(?:skills|experience|education)\s*(?:&|and)\s*(?:qualifications?|experience|skills|education|requirements?|abilities)',
         rf'what you{_APOS}ll need', r'what you need(?: to succeed)?', rf'what we{_APOS}re looking for', r'what we look for',
@@ -780,12 +784,18 @@ def _rules(text, title, source, location=''):
                 obj.update(value=fallback, source='board_field', status='explicit',
                            evidence={'field': key, 'value': source.get(key)})
     education = []
-    for match in re.finditer(r"\b(?:bachelor'?s?|master'?s?|Ph\.?D\.?|doctorate|associate'?s?|high school diploma|GED)(?:\s+degree)?\b", text, re.I):
+    for match in re.finditer(r"\b(?:bachelor'?s?|master'?s?|Ph\.?D\.?|doctorate|associate'?s?|advanced degree|university degree|college degree|high school diploma|GED)(?:\s+degree)?\b|\bdegree\s+in\s+(?:computer science|data science|engineering|chemical engineering|mathematics|statistics|physics|science|chemistry|biology|stem|business|finance|accounting|economics|supply chain|logistics|operations|veterinary|nursing|radiologic|human resources|marketing|law|information technology)\b", text, re.I):
         education.append({'value': match.group(), 'requirement': requirement(text, match.start(), match.end()),
                           'evidence': evidence(text, match.start(), match.end(), context=True), 'source': 'jd'})
     return {'version': VERSION, 'salary_candidates': salaries, 'skills': skills,
             'work_mode': modes, 'job_type': types, 'experience': experience_candidates(text),
-            'education': education, 'model': {'status': 'disabled'}}
+            'education': education,
+            'certifications': extract_certifications(text),
+            'travel': extract_travel(text),
+            'relocation_assistance': extract_relocation(text),
+            'languages': extract_languages(text),
+            'work_schedule': extract_schedule(text),
+            'model': {'status': 'disabled'}}
 
 
 _DOLLAR_COUNTRIES = [
@@ -898,6 +908,16 @@ def select_salary(candidates, location=''):
             currencies = {c.get('currency') for c in resolved}
         periods = {c['period'] for c in resolved}
         if len(currencies) > 1 or len(periods) > 1:
+            # Dual annual + hourly equivalent ("$130k-$190k/year ($62-$91/hour)"): keep annual.
+            if len(currencies) == 1 and periods == {'year', 'hour'}:
+                annual = [c for c in resolved if c['period'] == 'year' and c.get('min') and c.get('max')]
+                hourly = [c for c in resolved if c['period'] == 'hour' and c.get('min') and c.get('max')]
+                if annual and hourly:
+                    a_low, h_low = annual[0]['min'] / 2080.0, hourly[0]['min']
+                    if 0.75 * h_low <= a_low <= 1.3 * h_low:
+                        resolved = annual
+                        periods = {'year'}
+        if len(currencies) > 1 or len(periods) > 1:
             # Pay is usually one period; keep the one with a range (hourly add-ons are single amounts).
             ranged = [c for c in resolved if c['min'] is not None and c['max'] is not None and c['min'] < c['max']]
             if len({(c.get('currency'), c['period']) for c in ranged}) == 1:
@@ -994,6 +1014,7 @@ _EDU_DEGREE_PATTERNS = [
     # Case-insensitive spelled-out degree phrases (never match bare "Associate" or English words like "as", "be", "me")
     (re.compile(r"\b(?:Doctorate|Doctor\s+of\s+Philosophy)\b", re.I), "PhD"),
     (re.compile(r"\b(?:Master'?s?\s+degree|Master\s+of\s+(?:Science|Arts|Engineering|Technology|Business\s+Administration))\b", re.I), "Master's Degree"),
+    (re.compile(r"\bAdvanced\s+Degree\b", re.I), "Advanced Degree"),
     (re.compile(r"\b(?:Bachelor'?s?\s+degree|Bachelor\s+of\s+(?:Science|Arts|Engineering|Technology|Business))\b", re.I), "Bachelor's Degree"),
     (re.compile(r"\b(?:Associate'?s?\s+degree|Associate\s+of\s+(?:Science|Arts))\b", re.I), "Associate's Degree"),
     (re.compile(r"\b(?:High\s+School\s+Diploma|GED)\b", re.I), "High School / GED"),
@@ -1002,6 +1023,8 @@ _EDU_DEGREE_PATTERNS = [
     (re.compile(r"\b(?:M\.?S\.?|M\.?Sc\.?|M\.?Tech\.?|MBA|M\.E\.|M\.A\.)\b"), "Master's Degree"),
     (re.compile(r"\b(?:B\.?S\.?|B\.?Sc\.?|B\.?Tech\.?|B\.E\.|B\.A\.)\b"), "Bachelor's Degree"),
     (re.compile(r"\b(?:A\.S\.|A\.A\.)\b"), "Associate's Degree"),
+    (re.compile(r"\b(?:University|College)\s+Degree\b", re.I), "College Degree"),
+    (re.compile(r"\bDegree\s+in\s+(?:Computer Science|Data Science|Engineering|Chemical Engineering|Mathematics|Statistics|Physics|Science|Chemistry|Biology|STEM|Business|Finance|Accounting|Economics|Supply Chain|Logistics|Operations|Veterinary|Nursing|Radiologic|Human Resources|Marketing|Law|Information Technology)\b", re.I), "College Degree"),
 ]
 
 _CANONICAL_EDU_MAP = {
@@ -1010,7 +1033,79 @@ _CANONICAL_EDU_MAP = {
     "bachelor": "Bachelor's Degree", "bachelors": "Bachelor's Degree", "bachelor's": "Bachelor's Degree", "bachelor's degree": "Bachelor's Degree",
     "associate": "Associate's Degree", "associates": "Associate's Degree", "associate's": "Associate's Degree", "associate's degree": "Associate's Degree",
     "high school diploma": "High School / GED", "ged": "High School / GED",
+    "advanced degree": "Advanced Degree", "college degree": "College Degree", "university degree": "College Degree",
 }
+
+
+_CERT_PATTERNS = [
+    (re.compile(r'\bCPA\b'), 'CPA'),
+    (re.compile(r'\bCFA\b'), 'CFA'),
+    (re.compile(r'\bPMP\b'), 'PMP'),
+    (re.compile(r'\bPRINCE2\b', re.I), 'PRINCE2'),
+    (re.compile(r'\b(?:Lean\s+)?Six\s+Sigma\s+(?:Master\s+)?(?:Black|Green|Yellow)\s+Belt\b', re.I), 'Six Sigma'),
+    (re.compile(r'\bCSCP\b'), 'CSCP'),
+    (re.compile(r'\bCPIM\b'), 'CPIM'),
+    (re.compile(r'\bCPSM\b'), 'CPSM'),
+    (re.compile(r'\bAPICS\b'), 'APICS'),
+    (re.compile(r'\bCISSP\b'), 'CISSP'),
+    (re.compile(r'\bCISM\b'), 'CISM'),
+    (re.compile(r'\bCISA\b'), 'CISA'),
+    (re.compile(r'\bSecurity\+', re.I), 'Security+'),
+    (re.compile(r'\bAWS\s+Certified\b', re.I), 'AWS Certified'),
+    (re.compile(r'\bCKA\b'), 'CKA'),
+    (re.compile(r'\bSHRM[- ]?(?:CP|SCP)\b', re.I), 'SHRM-CP/SCP'),
+    (re.compile(r'\b(?:SPHR|PHR)\b'), 'PHR/SPHR'),
+    (re.compile(r'\b(?:RN|BSN|MSN)\b'), 'RN/BSN'),
+    (re.compile(r'\bPA[- ]C\b'), 'PA-C'),
+    (re.compile(r'\bSeries\s+(?:7|63|65|66|24)\b', re.I), 'FINRA Series License'),
+    (re.compile(r'\bOSHA\s*(?:10|30)\b', re.I), 'OSHA 10/30'),
+    (re.compile(r'\bCDL\s*(?:Class\s*)?[AB]?\b'), 'CDL'),
+    (re.compile(r'\bISO\s*(?:9001|13485|14001|27001|45001)\b', re.I), 'ISO Standard'),
+    (re.compile(r'\bAS9100\b', re.I), 'AS9100'),
+    (re.compile(r'\bPE\s+(?:license|licensed|certification)\b|\bProfessional\s+Engineer\b', re.I), 'PE License'),
+    (re.compile(r'\bBar\s+(?:admission|license|member)\b', re.I), 'Bar License'),
+    (re.compile(r'\bActive\s+(?:MD|DO)\s+license\b', re.I), 'MD/DO License'),
+]
+
+
+def extract_certifications(text: str) -> list[str]:
+    if not text:
+        return []
+    return [label for pat, label in _CERT_PATTERNS if pat.search(text)]
+
+
+def extract_travel(text: str) -> str | None:
+    if not text:
+        return None
+    m = re.search(r'(?:travel(?:\s+required|\s+requirement|\s+expectation)?[:\s]+(?:up\s+to\s+|approximately\s+|~)?\d{1,3}%|\bup\s+to\s+\d{1,3}%\s+(?:domestic\s+|international\s+)?travel\b|\b\d{1,3}%\s+(?:domestic\s+|international\s+)?travel(?:\s+required)?\b)', text, re.I)
+    return m.group(0).strip()[:60] if m else None
+
+
+def extract_relocation(text: str) -> bool | None:
+    if not text:
+        return None
+    if re.search(r'\bno\s+relocation\s+(?:assistance|package|support|available|provided|offered)\b|\brelocation\s+(?:assistance\s+)?(?:is\s+)?not\s+(?:available|provided|offered)\b', text, re.I):
+        return False
+    if re.search(r'\brelocation\s+(?:assistance|package|support|reimbursement|allowance)\s+(?:is\s+)?(?:available|provided|offered|included)\b', text, re.I):
+        return True
+    return None
+
+
+def extract_languages(text: str) -> list[str]:
+    if not text:
+        return []
+    langs = ('Spanish', 'French', 'German', 'Mandarin', 'Cantonese', 'Japanese', 'Korean', 'Portuguese', 'Italian', 'Dutch', 'Arabic', 'Hindi', 'Russian', 'Polish', 'Swedish')
+    return [
+        lang for lang in langs
+        if re.search(rf'\b(?:bilingual|fluent|fluency|proficient|proficiency|native|speak(?:ing)?|written\s+and\s+verbal)\b[^.\n]{{0,45}}\b{lang}\b|\b{lang}\s+(?:language|fluency|proficiency|required|preferred|speaker)\b', text, re.I)
+    ]
+
+
+def extract_schedule(text: str) -> str | None:
+    if not text:
+        return None
+    m = re.search(r'\b(?:shift\s*:\s*[^\n.;|]{3,45}|(?:mon(?:day)?\s*[-–to]+\s*fri(?:day)?|first shift|second shift|third shift|night shift|day shift|swing shift|on[- ]call\s+rotation))\b', text, re.I)
+    return m.group(0).strip()[:60] if m else None
 
 
 def _canonical_edu_label(val: str) -> str:
@@ -1026,9 +1121,13 @@ def _canonical_edu_label(val: str) -> str:
 _STUDY_FIELD_REGEX = re.compile(
     r"\b(?:degree\s+(?:in|of)\s+|in\s+|major\s+in\s+|background\s+in\s+)"
     r"((?:Computer Science|Data Science|Artificial Intelligence|Machine Learning|Software Engineering|"
-    r"Electrical Engineering|Computer Engineering|Information Technology|Statistics|Mathematics|"
-    r"Physics|Robotics|Informatics|Supply Chain|Operations Management|Business Administration|"
-    r"Logistics|Industrial Engineering|STEM)(?:\s+(?:or|and|related)\s+[\w\s]{1,30})?)\b",
+    r"Electrical Engineering|Computer Engineering|Mechanical Engineering|Chemical Engineering|"
+    r"Civil Engineering|Biomedical Engineering|Industrial Engineering|Information Technology|"
+    r"Information Systems|Cybersecurity|Statistics|Mathematics|Physics|Chemistry|Biology|"
+    r"Biochemistry|Materials Science|Robotics|Informatics|Supply Chain|Operations Management|"
+    r"Business Administration|Finance|Accounting|Economics|Logistics|Marketing|Communications|"
+    r"Human Resources|Psychology|Law|Nursing|Public Health|Veterinary Technology|"
+    r"Radiologic Technology|STEM)(?:\s+(?:or|and|related)\s+[\w\s]{1,30})?)\b",
     re.I,
 )
 
@@ -1045,6 +1144,8 @@ def _extract_study_details(text, existing_edu, basic_q, pref_q):
             degrees.append(canon)
     for deg_re, deg_name in _EDU_DEGREE_PATTERNS:
         if deg_re.search(text) and deg_name not in degrees:
+            if deg_name == "College Degree" and any(d in degrees for d in ("Bachelor's Degree", "Master's Degree", "PhD", "Associate's Degree", "Advanced Degree")):
+                continue
             degrees.append(deg_name)
     degrees = list(dict.fromkeys(degrees))
 

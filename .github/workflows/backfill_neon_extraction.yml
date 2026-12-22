@@ -1,0 +1,68 @@
+name: Backfill Neon Extraction (jd-v9)
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: 'Comma-separated shards (e.g. DB4,DB5 or ALL)'
+        required: true
+        type: string
+        default: 'DB4,DB5'
+      apply:
+        description: 'Apply updates to Neon (uncheck for dry-run)'
+        required: true
+        type: boolean
+        default: true
+      only_stale:
+        description: 'Skip rows already at current extraction version'
+        required: true
+        type: boolean
+        default: true
+      workers:
+        description: 'Multiprocessing worker count'
+        required: true
+        type: string
+        default: '4'
+
+jobs:
+  backfill:
+    name: "Backfill Neon Extraction"
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: "1"
+      JOBS_DATABASE_URL_2: ${{ secrets.JOBS_DATABASE_URL_2 }}
+      JOBS_DATABASE_URL_3: ${{ secrets.JOBS_DATABASE_URL_3 }}
+      JOBS_DATABASE_URL_4: ${{ secrets.JOBS_DATABASE_URL_4 }}
+      JOBS_DATABASE_URL_5: ${{ secrets.JOBS_DATABASE_URL_5 }}
+      JOBS_DATABASE_URL_6: ${{ secrets.JOBS_DATABASE_URL_6 }}
+      JOBS_DATABASE_URL_7: ${{ secrets.JOBS_DATABASE_URL_7 }}
+      JOBS_DATABASE_URL_8: ${{ secrets.JOBS_DATABASE_URL_8 }}
+      JOBS_DATABASE_URL_9: ${{ secrets.JOBS_DATABASE_URL_9 }}
+      JOBS_DATABASE_URL_10: ${{ secrets.JOBS_DATABASE_URL_10 }}
+      JOBS_DATABASE_URL_11: ${{ secrets.JOBS_DATABASE_URL_11 }}
+      JOBS_DATABASE_URL_12: ${{ secrets.JOBS_DATABASE_URL_12 }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "psycopg[binary]" pydantic
+
+      - name: Run Neon Extraction Backfill
+        run: |
+          ARGS=(--shards "${{ inputs.shards }}" --workers "${{ inputs.workers }}" --batch-size 500)
+          if [ "${{ inputs.apply }}" = "true" ]; then
+            ARGS+=(--apply)
+          fi
+          if [ "${{ inputs.only_stale }}" = "true" ]; then
+            ARGS+=(--only-stale)
+          fi
+          python -u scripts/backfill_neon_extraction.py "${ARGS[@]}"

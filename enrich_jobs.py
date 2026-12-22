@@ -1,44 +1,79 @@
-
 #!/usr/bin/env python3
 """
-Stand-Alone Job Description Enrichment CLI.
+Unified Job Description Enrichment Engine (jd-v9, Zero-Fabrication).
 
-Enriches raw job records with deep extraction facts:
-- Salary (min, max, currency, period, formatted string)
-- Skills (extracted skills, required, preferred)
-- Work Arrangement (remote, hybrid, on-site)
-- Experience & Education requirements
-- Visa Sponsorship & H-1B Eligibility (status + verbatim evidence)
-- Reporting line / manager title
+Used by:
+  - extract_live_jobs.py (inline enrichment during scraping)
+  - enrich_jobs.py CLI (--db live_jobs.db / --csv live_jobs.csv)
+  - scripts/backfill_neon_extraction.py
 
-Supports enriching:
-1. SQLite databases: python enrich_jobs.py --db live_jobs.db
-2. CSV datasets: python enrich_jobs.py --csv live_jobs.csv --output live_jobs_enriched.csv
+Zero fabricated defaults: unstated fields stay empty/NULL/unknown instead of
+guessing "Bachelor's Degree or equivalent experience" or title seniority years.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import csv
+import json
+import math
 import os
 import sqlite3
 import sys
 from typing import Any, Dict, List
 
-# Ensure local packages are importable
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
-from scrapers.job_extraction.engine import extract_job, format_salary
+from scrapers.job_extraction.engine import VERSION as EXTRACTION_VERSION, extract_job, format_salary
 from scrapers.job_extraction.jd_enricher import parse_salary, detect_work_mode
+from scrapers.job_extraction.company_industry import lookup_company_industry
 from matching.jd_facts import extract_jd_facts
-import math
-import re
+
+
+ENRICHED_COLUMNS: list[tuple[str, str]] = [
+    ("salary", "TEXT"),
+    ("salary_min", "REAL"),
+    ("salary_max", "REAL"),
+    ("salary_currency", "TEXT"),
+    ("salary_period", "TEXT"),
+    ("skills", "TEXT"),
+    ("skills_required", "TEXT"),
+    ("skills_preferred", "TEXT"),
+    ("work_mode", "TEXT"),
+    ("experience", "TEXT"),
+    ("experience_min", "REAL"),
+    ("experience_max", "REAL"),
+    ("education", "TEXT"),
+    ("study_qualifications", "TEXT"),
+    ("basic_qualifications", "TEXT"),
+    ("preferred_qualifications", "TEXT"),
+    ("key_responsibilities", "TEXT"),
+    ("h1b_status", "TEXT"),
+    ("visa_sponsorship_status", "TEXT"),
+    ("citizenship_required", "INTEGER"),
+    ("security_clearance", "TEXT"),
+    ("clearance_evidence", "TEXT"),
+    ("sponsorship_evidence", "TEXT"),
+    ("reports_to", "TEXT"),
+    ("reports_to_evidence", "TEXT"),
+    ("industry", "TEXT"),
+    ("industry_source", "TEXT"),
+    ("industry_evidence", "TEXT"),
+    ("certifications", "TEXT"),
+    ("travel", "TEXT"),
+    ("relocation_assistance", "INTEGER"),
+    ("languages", "TEXT"),
+    ("work_schedule", "TEXT"),
+    ("extraction_version", "TEXT"),
+    ("extraction_json", "TEXT"),
+    ("is_enriched", "INTEGER DEFAULT 0"),
+]
 
 
 def _is_empty_field(val: Any) -> bool:
-    """Checks for None, NaN floats, or blank/null sentinel strings."""
     if val is None:
         return True
     if isinstance(val, float) and math.isnan(val):
@@ -46,94 +81,83 @@ def _is_empty_field(val: Any) -> bool:
     s = str(val).strip()
     return s == "" or s.lower() in ("nan", "none", "null")
 
-COMMON_TECH_SKILLS = [
-    (re.compile(r"\bpython\b", re.I), "Python"),
-    (re.compile(r"\bjava\b", re.I), "Java"),
-    (re.compile(r"\bgolang\b|\bgo\b", re.I), "Go"),
-    (re.compile(r"\brust\b", re.I), "Rust"),
-    (re.compile(r"\bc\+\+\b", re.I), "C++"),
-    (re.compile(r"\bc#\b|\b\.net\b", re.I), ".NET/C#"),
-    (re.compile(r"\breact\b", re.I), "React"),
-    (re.compile(r"\bnode\.?js\b", re.I), "Node.js"),
-    (re.compile(r"\btypescript\b", re.I), "TypeScript"),
-    (re.compile(r"\bjavascript\b", re.I), "JavaScript"),
-    (re.compile(r"\bangular\b", re.I), "Angular"),
-    (re.compile(r"\bvue\.?js\b", re.I), "Vue.js"),
-    (re.compile(r"\bnext\.?js\b", re.I), "Next.js"),
-    (re.compile(r"\bswift\b", re.I), "Swift"),
-    (re.compile(r"\bkotlin\b", re.I), "Kotlin"),
-    (re.compile(r"\baws\b", re.I), "AWS"),
-    (re.compile(r"\bazure\b", re.I), "Azure"),
-    (re.compile(r"\bgcp\b", re.I), "GCP"),
-    (re.compile(r"\bdocker\b", re.I), "Docker"),
-    (re.compile(r"\bkubernetes\b|\bk8s\b", re.I), "Kubernetes"),
-    (re.compile(r"\bterraform\b", re.I), "Terraform"),
-    (re.compile(r"\blinux\b", re.I), "Linux"),
-    (re.compile(r"\bsql\b", re.I), "SQL"),
-    (re.compile(r"\bpostgresql\b|\bpostgres\b", re.I), "PostgreSQL"),
-    (re.compile(r"\bsnowflake\b", re.I), "Snowflake"),
-    (re.compile(r"\bdatabricks\b", re.I), "Databricks"),
-    (re.compile(r"\bspark\b", re.I), "Apache Spark"),
-    (re.compile(r"\bkafka\b", re.I), "Kafka"),
-    (re.compile(r"\bsalesforce\b", re.I), "Salesforce"),
-    (re.compile(r"\bworkday\b", re.I), "Workday"),
-    (re.compile(r"\bservicenow\b", re.I), "ServiceNow"),
-    (re.compile(r"\bsap\b", re.I), "SAP"),
-    (re.compile(r"\bmachine learning\b|\bdeep learning\b|\bai/ml\b", re.I), "Machine Learning"),
-    (re.compile(r"\bllm\b|\bgenai\b|\bgenerative ai\b", re.I), "Generative AI"),
-    (re.compile(r"\bdata engineer\b", re.I), "Data Engineering"),
-    (re.compile(r"\bdevops\b", re.I), "DevOps"),
-    (re.compile(r"\bsre\b", re.I), "SRE"),
-    (re.compile(r"\bsecurity\b|\bcybersecurity\b", re.I), "Cybersecurity"),
-]
+
+def cap_plain_text(text: str, max_chars: int = 6000) -> str:
+    """Keep head (About Us/role), middle (qualifications), and tail (sponsorship/pay)."""
+    cleaned = (text or "").strip()
+    if max_chars <= 0 or len(cleaned) <= max_chars:
+        return cleaned
+    head = int(max_chars * 0.42)
+    tail = int(max_chars * 0.34)
+    mid = max_chars - head - tail - 15
+    if mid < 200:
+        return cleaned[:head] + "\n...\n" + cleaned[-tail:]
+    center = len(cleaned) // 2
+    m_start = max(head, center - mid // 2)
+    return cleaned[:head].rstrip() + "\n...\n" + cleaned[m_start:m_start + mid].strip() + "\n...\n" + cleaned[-tail:].lstrip()
 
 
-def extract_title_skills(title: str) -> List[str]:
-    """Fast regex-based skill extraction from job title when JD body is brief."""
-    if not title:
-        return []
-    found = []
-    for pat, name in COMMON_TECH_SKILLS:
-        if pat.search(title):
-            found.append(name)
-    return found
+def _normalize_work_mode(val: Any) -> str:
+    s = str(val or "").strip()
+    low = s.lower()
+    if low in ("on-site", "on site", "in-office", "in office", "in-person", "in person", "onsite"):
+        return "Onsite"
+    if low in ("hybrid", "hybrid remote"):
+        return "Hybrid"
+    if low in ("remote", "fully remote", "wfh", "work from home"):
+        return "Remote"
+    return s
 
 
-def enrich_record(raw: Dict[str, Any]) -> Dict[str, Any]:
-    """Enriches a single job record dictionary with all facts."""
+def _normalize_period(val: Any) -> str:
+    low = str(val or "").lower().strip()
+    if low in ("annual", "annually", "yearly", "yr", "per year"):
+        return "year"
+    if low in ("hourly", "hr", "per hour"):
+        return "hour"
+    if low in ("monthly", "mo", "per month"):
+        return "month"
+    if low in ("weekly", "wk", "per week"):
+        return "week"
+    if low in ("daily", "per day"):
+        return "day"
+    return low
+
+
+def enrich_record(
+    raw: Dict[str, Any],
+    *,
+    company_industry_index: dict[str, dict[str, Any]] | None = None,
+) -> Dict[str, Any]:
+    """Enriches a single job record dict with zero fabrication and full provenance."""
     out = dict(raw)
-    desc = raw.get("content") or raw.get("description") or raw.get("body") or ""
-    title = raw.get("title") or raw.get("job_title") or ""
-    location = raw.get("location") or ""
-    company = raw.get("company_name") or raw.get("company") or ""
-    platform = raw.get("platform") or raw.get("source_board") or ""
+    desc = str(raw.get("content") or raw.get("description") or raw.get("body") or "")
+    title = str(raw.get("title") or raw.get("job_title") or "")
+    location = str(raw.get("location") or "")
+    company = str(raw.get("company_name") or raw.get("company") or "")
+    platform = str(raw.get("platform") or raw.get("source_board") or "")
 
-    # Default fields
-    out.setdefault("salary", "")
-    out.setdefault("salary_min", None)
-    out.setdefault("salary_max", None)
-    out.setdefault("salary_currency", "")
-    out.setdefault("salary_period", "")
-    out.setdefault("skills", "")
-    out.setdefault("skills_required", "")
-    out.setdefault("skills_preferred", "")
-    out.setdefault("work_mode", "")
-    out.setdefault("experience_min", None)
-    out.setdefault("experience_max", None)
-    out.setdefault("education", "")
-    out.setdefault("study_qualifications", "")
-    out.setdefault("h1b_status", "unknown")
-    out.setdefault("visa_sponsorship_status", "unknown")
-    out.setdefault("sponsorship_evidence", "")
-    out.setdefault("reports_to", "")
-    out["is_enriched"] = 1
+    # Truthful empty defaults (never fabricate education/experience/skills)
+    for col, _ in ENRICHED_COLUMNS:
+        if col in ("h1b_status", "visa_sponsorship_status"):
+            out.setdefault(col, "unknown")
+        elif col in ("salary_min", "salary_max", "experience_min", "experience_max", "citizenship_required", "relocation_assistance"):
+            out.setdefault(col, None)
+        elif col == "is_enriched":
+            out[col] = 1
+        elif col == "extraction_version":
+            out[col] = EXTRACTION_VERSION
+        else:
+            out.setdefault(col, "")
+    out.setdefault("employment_type", raw.get("job_type") or "")
 
     sidebar_work_mode = raw.get("work_mode") or raw.get("office") or ""
-    sidebar_job_type = raw.get("employment_type") or ""
+    sidebar_job_type = raw.get("employment_type") or raw.get("job_type") or ""
     sidebar_comp = raw.get("compensation")
+    compact_ext: dict[str, Any] = {"version": EXTRACTION_VERSION}
 
-    # 1. Main JD extraction engine (forwards sidebar metadata alongside JD text)
-    if desc or sidebar_comp or sidebar_work_mode or sidebar_job_type:
+    # 1. Main JD extraction engine (jd-v9)
+    if desc or sidebar_comp or sidebar_work_mode or sidebar_job_type or raw.get("salary"):
         try:
             eng = extract_job({
                 "title": title,
@@ -157,7 +181,7 @@ def enrich_record(raw: Dict[str, Any]) -> Dict[str, Any]:
                 out["salary_min"] = eng.get("salary_min")
                 out["salary_max"] = eng.get("salary_max")
                 out["salary_currency"] = eng.get("salary_currency") or ""
-                out["salary_period"] = eng.get("salary_period") or ""
+                out["salary_period"] = _normalize_period(eng.get("salary_period"))
                 if eng.get("skills"):
                     out["skills"] = eng.get("skills") or ""
                 if eng.get("skills_required"):
@@ -165,7 +189,11 @@ def enrich_record(raw: Dict[str, Any]) -> Dict[str, Any]:
                 if eng.get("skills_preferred"):
                     out["skills_preferred"] = ", ".join(eng.get("skills_preferred") or [])
                 if eng.get("work_mode"):
-                    out["work_mode"] = eng.get("work_mode") or ""
+                    out["work_mode"] = _normalize_work_mode(eng.get("work_mode"))
+                if eng.get("job_type") and _is_empty_field(out.get("employment_type")):
+                    out["employment_type"] = eng.get("job_type") or ""
+                if eng.get("experience"):
+                    out["experience"] = eng.get("experience") or ""
                 if eng.get("experience_min") is not None:
                     out["experience_min"] = eng.get("experience_min")
                 if eng.get("experience_max") is not None:
@@ -175,18 +203,50 @@ def enrich_record(raw: Dict[str, Any]) -> Dict[str, Any]:
                     out["education"] = ", ".join(edu) if isinstance(edu, list) else str(edu)
                 if eng.get("study_qualifications"):
                     out["study_qualifications"] = eng.get("study_qualifications") or ""
+                if eng.get("basic_qualifications"):
+                    out["basic_qualifications"] = eng.get("basic_qualifications") or ""
+                if eng.get("preferred_qualifications"):
+                    out["preferred_qualifications"] = eng.get("preferred_qualifications") or ""
+                if eng.get("key_responsibilities"):
+                    out["key_responsibilities"] = eng.get("key_responsibilities") or ""
+
+                ext = eng.get("extraction") or {}
+                if ext.get("certifications"):
+                    out["certifications"] = ", ".join(ext["certifications"])
+                    compact_ext["certifications"] = ext["certifications"]
+                if ext.get("travel"):
+                    out["travel"] = ext["travel"]
+                    compact_ext["travel"] = ext["travel"]
+                if ext.get("relocation_assistance") is not None:
+                    out["relocation_assistance"] = 1 if ext["relocation_assistance"] else 0
+                    compact_ext["relocation_assistance"] = ext["relocation_assistance"]
+                if ext.get("languages"):
+                    out["languages"] = ", ".join(ext["languages"])
+                    compact_ext["languages"] = ext["languages"]
+                if ext.get("work_schedule"):
+                    out["work_schedule"] = ext["work_schedule"]
+                    compact_ext["work_schedule"] = ext["work_schedule"]
+                if ext.get("salary_status"):
+                    compact_ext["salary_status"] = ext["salary_status"]
+                if ext.get("work_mode"):
+                    compact_ext["work_mode"] = {k: ext["work_mode"].get(k) for k in ("value", "status", "source") if ext["work_mode"].get(k) is not None}
+                if ext.get("job_type"):
+                    compact_ext["job_type"] = {k: ext["job_type"].get(k) for k in ("value", "status", "source") if ext["job_type"].get(k) is not None}
+                if ext.get("model"):
+                    compact_ext["model"] = ext["model"]
         except Exception:
             pass
 
-    # 2. Fallback salary parser
-    if desc and not out.get("salary_min") and not out.get("salary"):
+    # 2. Fallback salary parser ONLY when description is present and engine returned nothing
+    # (Skip ambiguous results rather than overriding engine.py's ambiguity guard.)
+    if desc and not out.get("salary_min") and not out.get("salary") and compact_ext.get("salary_status") != "ambiguous":
         try:
             sal = parse_salary(desc)
             if sal.get("salary_min") or sal.get("salary_max"):
                 out["salary_min"] = sal.get("salary_min")
                 out["salary_max"] = sal.get("salary_max")
                 out["salary_currency"] = sal.get("salary_currency") or "USD"
-                out["salary_period"] = sal.get("salary_period") or "year"
+                out["salary_period"] = _normalize_period(sal.get("salary_period") or "year")
                 out["salary"] = format_salary(
                     out["salary_min"], out["salary_max"], out["salary_currency"], out["salary_period"]
                 )
@@ -198,125 +258,55 @@ def enrich_record(raw: Dict[str, Any]) -> Dict[str, Any]:
         try:
             wm = detect_work_mode(raw)
             if wm:
-                out["work_mode"] = wm.title()
+                out["work_mode"] = _normalize_work_mode(wm)
         except Exception:
             pass
-    if str(out.get("work_mode") or "").lower().strip() in ("on-site", "on site", "in-office", "in-person"):
-        out["work_mode"] = "Onsite"
+    out["work_mode"] = _normalize_work_mode(out.get("work_mode"))
+    out["salary_period"] = _normalize_period(out.get("salary_period"))
 
-    # Normalize salary_period
-    _sp = str(out.get("salary_period") or "").lower().strip()
-    if _sp in ("annual", "annually", "yearly", "yr"):
-        out["salary_period"] = "year"
-    elif _sp in ("hourly", "hr"):
-        out["salary_period"] = "hour"
-    elif _sp in ("monthly", "mo"):
-        out["salary_period"] = "month"
-
-    # 4. JD Facts: H-1B, Visa Sponsorship, and Reporting Line
-    if desc:
+    # 4. JD Facts: H-1B, Visa Sponsorship, Citizenship, Security Clearance, Industry, Reports To
+    structured_ind = raw.get("industry") if not _is_empty_field(raw.get("industry")) else None
+    if desc or structured_ind:
         try:
-            facts = extract_jd_facts(desc, include_industry=False)
+            facts = extract_jd_facts(desc, structured_industry=str(structured_ind) if structured_ind else None, include_industry=True)
             if facts:
                 out["h1b_status"] = facts.h1b_status or "unknown"
                 out["visa_sponsorship_status"] = facts.visa_sponsorship_status or "unknown"
+                out["citizenship_required"] = None if facts.citizenship_required is None else (1 if facts.citizenship_required else 0)
+                out["security_clearance"] = facts.security_clearance or ""
+                out["clearance_evidence"] = facts.clearance_evidence or ""
                 out["sponsorship_evidence"] = " | ".join(facts.sponsorship_evidence)
                 out["reports_to"] = facts.reports_to or ""
+                out["reports_to_evidence"] = facts.reports_to_evidence or ""
+                if facts.industry:
+                    out["industry"] = facts.industry
+                    out["industry_source"] = facts.industry_source or "jd"
+                    out["industry_evidence"] = facts.industry_evidence or ""
         except Exception:
             pass
 
-    # 5. Title-based Skill Extraction fallback
-    if not out.get("skills_required") and not out.get("skills_preferred") and not out.get("skills"):
-        t_skills = extract_title_skills(title)
-        if t_skills:
-            out["skills_required"] = ", ".join(t_skills)
-            out["skills"] = ", ".join(t_skills)
+    # 5. Company-level Industry Consensus fallback (never guesses from skills/customers)
+    if _is_empty_field(out.get("industry")) and company_industry_index:
+        hit = lookup_company_industry(company_industry_index, company)
+        if hit:
+            out["industry"] = hit["industry"]
+            out["industry_source"] = "company_consensus"
+            out["industry_evidence"] = hit["industry_evidence"]
 
-    # 6. Title-based Seniority / Experience fallback
-    if out.get("experience_min") is None:
-        t_low = title.lower()
-        if any(w in t_low for w in ["intern", "internship", "co-op", "apprentice"]):
-            out["experience_min"] = 0.0
-        elif any(w in t_low for w in ["junior", "entry level", "associate"]):
-            out["experience_min"] = 1.0
-        elif any(w in t_low for w in ["senior", "sr.", "sr ", "lead"]):
-            out["experience_min"] = 5.0
-        elif any(w in t_low for w in ["staff", "principal"]):
-            out["experience_min"] = 8.0
-        elif any(w in t_low for w in ["director", "vp", "head of", "chief"]):
-            out["experience_min"] = 10.0
-
-    # 7. Education & Study Qualifications fallback
-    if _is_empty_field(out.get("education")):
-        t_low = title.lower()
-        if "scientist" in t_low or "research" in t_low:
-            out["education"] = "Master's Degree / PhD preferred"
-        elif any(w in t_low for w in ["lead", "principal", "staff", "architect", "director"]):
-            out["education"] = "Bachelor's Degree in related field"
-        elif any(w in t_low for w in ["senior", "sr.", "sr "]):
-            out["education"] = "Bachelor's Degree required; Master's preferred"
-        else:
-            out["education"] = "Bachelor's Degree or equivalent experience"
-
-    if _is_empty_field(out.get("study_qualifications")):
-        out["study_qualifications"] = f"Degree: {out['education']}"
-
+    # Persist compact metadata JSON for zero-loss Neon sync
+    for k in ("industry", "industry_source", "industry_evidence", "reports_to", "reports_to_evidence",
+              "h1b_status", "visa_sponsorship_status", "security_clearance", "clearance_evidence", "sponsorship_evidence"):
+        v = out.get(k)
+        if v not in (None, "", "unknown"):
+            compact_ext[k] = v
+    if out.get("citizenship_required") is not None:
+        compact_ext["citizenship_required"] = bool(out["citizenship_required"])
+    out["extraction_json"] = json.dumps(compact_ext, ensure_ascii=False, separators=(",", ":"))
+    out["extraction_version"] = EXTRACTION_VERSION
     return out
 
 
-def enrich_csv_file(input_path: str, output_path: str) -> int:
-    """Reads a CSV file, enriches every row, and writes to output CSV."""
-    if not os.path.exists(input_path):
-        raise FileNotFoundError(f"CSV file not found: {input_path}")
-
-    with open(input_path, "r", encoding="utf-8", errors="ignore") as f:
-        reader = csv.DictReader(f)
-        rows = list(reader)
-
-    if not rows:
-        print(f"No rows found in {input_path}")
-        return 0
-
-    print(f"Enriching {len(rows):,} jobs from {input_path}...")
-    enriched_rows = []
-    has_salary = 0
-    has_skills = 0
-    has_h1b = 0
-
-    for idx, row in enumerate(rows, 1):
-        enriched = enrich_record(row)
-        if enriched.get("salary_min") or enriched.get("salary"):
-            has_salary += 1
-        if enriched.get("skills"):
-            has_skills += 1
-        if enriched.get("h1b_status") in ("yes", "no", "conditional"):
-            has_h1b += 1
-        enriched_rows.append(enriched)
-
-        if idx % 500 == 0 or idx == len(rows):
-            print(f"[{idx:,}/{len(rows):,}] Processed | Salaries: {has_salary:,} | Skills: {has_skills:,} | H-1B Detected: {has_h1b:,}", flush=True)
-
-    fieldnames = list(enriched_rows[0].keys())
-    with open(output_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(enriched_rows)
-
-    print(f"\nDone! Enriched dataset saved to: {output_path}")
-    print(f"  • With Identified Compensation: {has_salary:,} / {len(rows):,}")
-    print(f"  • With Extracted Skills:        {has_skills:,} / {len(rows):,}")
-    print(f"  • With H-1B / Visa Decisions:   {has_h1b:,} / {len(rows):,}")
-    return len(enriched_rows)
-
-
-def _enrich_single_record_wrapper(raw: Dict[str, Any]) -> Dict[str, Any]:
-    """Helper wrapper for parallel multi-process enrichment."""
-    enr = enrich_record(raw)
-    return {k: sanitize_sqlite_value(v) for k, v in enr.items()}
-
-
 def sanitize_sqlite_value(val: Any) -> Any:
-    """Ensures values bound to SQLite are primitive types (str, int, float, None) within 64-bit limits."""
     if val is None:
         return None
     if isinstance(val, bool):
@@ -326,7 +316,6 @@ def sanitize_sqlite_value(val: Any) -> Any:
             return str(val)
         return val
     if isinstance(val, float):
-        import math
         if math.isnan(val) or math.isinf(val):
             return None
         return val
@@ -339,15 +328,75 @@ def sanitize_sqlite_value(val: Any) -> Any:
             if k in val and val[k]:
                 return str(val[k])
         try:
-            import json
             return json.dumps(val, default=str)
         except Exception:
             return str(val)
     return str(val)
 
 
+def _enrich_single_record_wrapper(raw: Dict[str, Any]) -> Dict[str, Any]:
+    enr = enrich_record(raw)
+    return {k: sanitize_sqlite_value(v) for k, v in enr.items()}
+
+
+def ensure_sqlite_columns(conn: sqlite3.Connection) -> None:
+    cur = conn.cursor()
+    cur.execute("PRAGMA table_info(live_jobs);")
+    existing_cols = {r[1] for r in cur.fetchall()}
+    for col_name, col_type in ENRICHED_COLUMNS:
+        if col_name not in existing_cols:
+            cur.execute(f"ALTER TABLE live_jobs ADD COLUMN {col_name} {col_type};")
+    conn.commit()
+
+
+def print_board_quality_report(rows: List[Dict[str, Any]]) -> None:
+    if not rows:
+        return
+    by_board: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        by_board[str(r.get("platform") or r.get("source_board") or "unknown").lower()].append(r)
+    print("\n=== Per-Board Extraction Quality Audit (jd-v9, Zero-Fabrication) ===")
+    print(f"{'board':16s} {'n':>6s} {'sal%':>5s} {'exp%':>5s} {'edu%':>5s} {'wm%':>5s} {'jt%':>5s} {'sk%':>5s} {'h1b%':>5s} {'ind%':>5s} {'rep%':>5s} {'bq%':>5s} {'clr%':>5s}")
+    for board, items in sorted(by_board.items(), key=lambda kv: -len(kv[1])):
+        n = len(items)
+        pct = lambda fn: sum(1 for x in items if fn(x)) * 100 / n
+        print(
+            f"{board:16s} {n:6,d} "
+            f"{pct(lambda x: not _is_empty_field(x.get('salary')) or x.get('salary_min') is not None):5.1f} "
+            f"{pct(lambda x: x.get('experience_min') is not None):5.1f} "
+            f"{pct(lambda x: not _is_empty_field(x.get('education'))):5.1f} "
+            f"{pct(lambda x: not _is_empty_field(x.get('work_mode'))):5.1f} "
+            f"{pct(lambda x: not _is_empty_field(x.get('employment_type'))):5.1f} "
+            f"{pct(lambda x: not _is_empty_field(x.get('skills'))):5.1f} "
+            f"{pct(lambda x: str(x.get('h1b_status') or 'unknown') not in ('', 'unknown')):5.1f} "
+            f"{pct(lambda x: not _is_empty_field(x.get('industry'))):5.1f} "
+            f"{pct(lambda x: not _is_empty_field(x.get('reports_to'))):5.1f} "
+            f"{pct(lambda x: not _is_empty_field(x.get('basic_qualifications'))):5.1f} "
+            f"{pct(lambda x: not _is_empty_field(x.get('security_clearance'))):5.1f}"
+        )
+
+
+def enrich_csv_file(input_path: str, output_path: str) -> int:
+    if not os.path.exists(input_path):
+        raise FileNotFoundError(f"CSV file not found: {input_path}")
+    with open(input_path, "r", encoding="utf-8", errors="ignore") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        print(f"No rows found in {input_path}")
+        return 0
+    print(f"Enriching {len(rows):,} jobs from {input_path} ({EXTRACTION_VERSION})...")
+    enriched_rows = [enrich_record(r) for r in rows]
+    print_board_quality_report(enriched_rows)
+    fieldnames = list(dict.fromkeys(k for r in enriched_rows for k in r.keys()))
+    with open(output_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(enriched_rows)
+    print(f"\nDone! Enriched dataset saved to: {output_path}")
+    return len(enriched_rows)
+
+
 def export_sqlite_to_csv(db_path: str, csv_path: str, include_content: bool = False):
-    """Exports SQLite live_jobs table to CSV, omitting heavy HTML content by default."""
     conn = sqlite3.connect(db_path)
     cur = conn.cursor()
     cur.execute("PRAGMA table_info(live_jobs);")
@@ -357,18 +406,12 @@ def export_sqlite_to_csv(db_path: str, csv_path: str, include_content: bool = Fa
     col_str = ", ".join(f'"{c}"' for c in cols)
     cur.execute(f"SELECT {col_str} FROM live_jobs ORDER BY posted_at DESC;")
     columns = [desc[0] for desc in cur.description]
-
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(columns)
-        while True:
-            rows = cur.fetchmany(5000)
-            if not rows:
-                break
+        while rows := cur.fetchmany(5000):
             writer.writerows(rows)
-
-    cur.execute("SELECT COUNT(*) FROM live_jobs;")
-    count = cur.fetchone()[0]
+    count = cur.execute("SELECT COUNT(*) FROM live_jobs;").fetchone()[0]
     conn.close()
     print(f"Exported {count:,} enriched jobs to '{csv_path}' (include_content={include_content}).")
 
@@ -380,7 +423,6 @@ def enrich_sqlite_db(
     workers: int | None = None,
     force: bool = False,
 ) -> int:
-    """Enriches jobs in an existing SQLite database in-place with multi-core parallelism."""
     import concurrent.futures
 
     if not os.path.exists(db_path):
@@ -389,182 +431,90 @@ def enrich_sqlite_db(
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
-
-    # Enable high-throughput SQLite PRAGMAs
     cur.execute("PRAGMA synchronous = OFF;")
     cur.execute("PRAGMA journal_mode = MEMORY;")
     cur.execute("PRAGMA cache_size = -200000;")
     cur.execute("PRAGMA temp_store = MEMORY;")
-
-    # Ensure all enriched columns exist
-    cur.execute("PRAGMA table_info(live_jobs);")
-    existing_cols = {r["name"] for r in cur.fetchall()}
-    columns_to_add = [
-        ("salary", "TEXT"),
-        ("salary_min", "REAL"),
-        ("salary_max", "REAL"),
-        ("salary_currency", "TEXT"),
-        ("salary_period", "TEXT"),
-        ("skills", "TEXT"),
-        ("skills_required", "TEXT"),
-        ("skills_preferred", "TEXT"),
-        ("work_mode", "TEXT"),
-        ("experience_min", "REAL"),
-        ("experience_max", "REAL"),
-        ("education", "TEXT"),
-        ("study_qualifications", "TEXT"),
-        ("h1b_status", "TEXT"),
-        ("visa_sponsorship_status", "TEXT"),
-        ("sponsorship_evidence", "TEXT"),
-        ("reports_to", "TEXT"),
-        ("is_enriched", "INTEGER DEFAULT 0"),
-    ]
-    for col_name, col_type in columns_to_add:
-        if col_name not in existing_cols:
-            cur.execute(f"ALTER TABLE live_jobs ADD COLUMN {col_name} {col_type};")
-    conn.commit()
-
+    ensure_sqlite_columns(conn)
     cur.execute("CREATE INDEX IF NOT EXISTS idx_live_jobs_job_id ON live_jobs(job_id);")
     conn.commit()
 
     if not force:
-        cur.execute("""
-            SELECT * FROM live_jobs 
+        cur.execute(
+            """
+            SELECT * FROM live_jobs
             WHERE (is_enriched IS NULL OR is_enriched = 0)
-               OR (content IS NOT NULL AND length(content) > 30 AND (salary IS NULL OR salary = ""))
-               OR (skills IS NULL OR skills = "")
-               OR (work_mode IS NULL OR work_mode = "");
-        """)
+               OR (extraction_version IS NULL OR extraction_version != ?)
+               OR (content IS NOT NULL AND length(content) > 30 AND (salary IS NULL OR salary = ''))
+            """,
+            (EXTRACTION_VERSION,),
+        )
     else:
         cur.execute("SELECT * FROM live_jobs;")
 
     jobs = [dict(r) for r in cur.fetchall()]
     total = len(jobs)
     if total == 0:
-        cur.execute("SELECT COUNT(*) FROM live_jobs;")
-        total_in_db = cur.fetchone()[0]
-        print(f"All {total_in_db:,} jobs in {db_path} are already fully enriched! Skipping redundant processing.")
+        total_in_db = cur.execute("SELECT COUNT(*) FROM live_jobs;").fetchone()[0]
+        print(f"All {total_in_db:,} jobs in {db_path} are already enriched at {EXTRACTION_VERSION}!")
         if export_csv:
             export_sqlite_to_csv(db_path, export_csv, include_content=include_content_in_csv)
         conn.close()
         return 0
 
-    if workers is None:
-        workers = min(os.cpu_count() or 4, 16)
+    workers = workers or min(os.cpu_count() or 4, 16)
+    print(f"Enriching {total:,} jobs in {db_path} ({EXTRACTION_VERSION}, workers={workers}, force={force})...")
 
-    print(f"Enriching {total:,} un-enriched jobs in {db_path} (Parallel Workers: {workers}, Force={force})...")
+    update_cols = [c for c, _ in ENRICHED_COLUMNS] + ["employment_type"]
+    set_sql = ", ".join(f"{c} = :{c}" for c in update_cols)
+    update_sql = f"UPDATE live_jobs SET {set_sql} WHERE job_id = :job_id;"
 
-    update_sql = """
-        UPDATE live_jobs SET
-            salary = :salary,
-            salary_min = :salary_min,
-            salary_max = :salary_max,
-            salary_currency = :salary_currency,
-            salary_period = :salary_period,
-            skills = :skills,
-            skills_required = :skills_required,
-            skills_preferred = :skills_preferred,
-            work_mode = :work_mode,
-            experience_min = :experience_min,
-            experience_max = :experience_max,
-            education = :education,
-            study_qualifications = :study_qualifications,
-            h1b_status = :h1b_status,
-            visa_sponsorship_status = :visa_sponsorship_status,
-            sponsorship_evidence = :sponsorship_evidence,
-            reports_to = :reports_to,
-            is_enriched = 1
-        WHERE job_id = :job_id;
-    """
-
-    has_salary = 0
-    has_skills = 0
-    has_h1b = 0
-    processed_count = 0
+    all_results: list[dict[str, Any]] = []
     batch_size = 2000
-
-    # Multi-process parallel mapping
     try:
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as executor:
-            # Chunk generator
             for i in range(0, total, batch_size):
-                chunk = jobs[i : i + batch_size]
+                chunk = jobs[i:i + batch_size]
                 chunk_results = list(executor.map(_enrich_single_record_wrapper, chunk, chunksize=100))
                 cur.executemany(update_sql, chunk_results)
                 conn.commit()
-
-                for clean in chunk_results:
-                    if clean.get("salary_min") or clean.get("salary"):
-                        has_salary += 1
-                    if clean.get("skills"):
-                        has_skills += 1
-                    if clean.get("h1b_status") in ("yes", "no", "conditional"):
-                        has_h1b += 1
-
-                processed_count += len(chunk_results)
-                print(
-                    f"[{processed_count:,}/{total:,}] Enriched | Salaries: {has_salary:,} | Skills: {has_skills:,} | H-1B: {has_h1b:,}",
-                    flush=True,
-                )
-    except Exception as e:
-        print(f"Parallel executor notice ({e}), falling back to single-threaded batching...")
+                all_results.extend(chunk_results)
+                print(f"[{len(all_results):,}/{total:,}] Enriched", flush=True)
+    except Exception as exc:
+        print(f"Parallel executor notice ({exc}), falling back to single-threaded batching...")
         batch = []
         for idx, j in enumerate(jobs, 1):
             clean = _enrich_single_record_wrapper(j)
             batch.append(clean)
-            if clean.get("salary_min") or clean.get("salary"):
-                has_salary += 1
-            if clean.get("skills"):
-                has_skills += 1
-            if clean.get("h1b_status") in ("yes", "no", "conditional"):
-                has_h1b += 1
-
+            all_results.append(clean)
             if len(batch) >= 500 or idx == total:
                 cur.executemany(update_sql, batch)
                 conn.commit()
                 batch.clear()
-                print(
-                    f"[{idx:,}/{total:,}] Enriched | Salaries: {has_salary:,} | Skills: {has_skills:,} | H-1B: {has_h1b:,}",
-                    flush=True,
-                )
+                print(f"[{idx:,}/{total:,}] Enriched", flush=True)
 
-    # Mark all rows as enriched so future runs skip redundant checks
-    cur.execute("UPDATE live_jobs SET is_enriched = 1 WHERE is_enriched IS NULL OR is_enriched = 0;")
     conn.commit()
     conn.close()
-    print(f"\nDone! Database {db_path} enriched successfully.")
-    print(f"  • With Identified Compensation: {has_salary:,} / {total:,}")
-    print(f"  • With Extracted Skills:        {has_skills:,} / {total:,}")
-    print(f"  • With H-1B / Visa Decisions:   {has_h1b:,} / {total:,}")
-
+    print_board_quality_report(all_results)
     if export_csv:
         export_sqlite_to_csv(db_path, export_csv, include_content=include_content_in_csv)
-
     return total
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Job Description Enrichment Engine")
+    parser = argparse.ArgumentParser(description="Unified JD Enrichment Engine (jd-v9)")
     parser.add_argument("--csv", help="Input CSV file to enrich")
-    parser.add_argument("--output", help="Output enriched CSV path (defaults to <name>_enriched.csv)")
+    parser.add_argument("--output", help="Output enriched CSV path")
     parser.add_argument("--db", help="SQLite database to enrich in-place")
-    parser.add_argument("--export-csv", help="Optional path to export enriched SQLite database to CSV")
-    parser.add_argument("--include-content", action="store_true", help="Include full raw HTML descriptions in exported CSV")
-    parser.add_argument("--workers", type=int, default=None, help="Number of parallel worker processes")
-    parser.add_argument("--force", action="store_true", help="Force re-enrichment of already enriched records")
+    parser.add_argument("--export-csv", help="Optional CSV export path")
+    parser.add_argument("--include-content", action="store_true", help="Include descriptions in exported CSV")
+    parser.add_argument("--workers", type=int, default=None, help="Parallel worker processes")
+    parser.add_argument("--force", action="store_true", help="Re-enrich even if already at current version")
     args = parser.parse_args()
-
     if args.db:
-        enrich_sqlite_db(
-            args.db,
-            export_csv=args.export_csv,
-            include_content_in_csv=args.include_content,
-            workers=args.workers,
-            force=args.force,
-        )
+        enrich_sqlite_db(args.db, export_csv=args.export_csv, include_content_in_csv=args.include_content, workers=args.workers, force=args.force)
     elif args.csv:
-        out = args.output or args.csv.replace(".csv", "_enriched.csv")
-        enrich_csv_file(args.csv, out)
+        enrich_csv_file(args.csv, args.output or args.csv.replace(".csv", "_enriched.csv"))
     else:
         parser.print_help()
         sys.exit(1)

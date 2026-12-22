@@ -2313,6 +2313,168 @@ async def extract_adp(http: AsyncHTTPClient, slug_or_url: str, full_content: boo
     return status, extracted
 
 
+async def extract_oracle_cloud(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    """Extract jobs from Oracle Cloud HCM (recruitingCEJobRequisitions) or Taleo fallback."""
+    if "taleo.net" in slug_or_url.lower():
+        return await extract_taleo(http, slug_or_url, full_content)
+    clean = slug_or_url.strip().rstrip("/")
+    if clean.startswith("http"):
+        m = re.match(r"https?://([^/]+)/hcmUI/CandidateExperience/(?:[a-z-]+/)?sites/([^/?#]+)", clean, re.I)
+        if not m:
+            return 0, []
+        host, site = m.group(1), m.group(2)
+    elif "/" in clean:
+        host, _, site = clean.partition("/")
+    else:
+        return 0, []
+
+    extracted: List[Dict[str, Any]] = []
+    offset = 0
+    total = 0
+    last_status = 200
+    while offset <= 2000:
+        url = (
+            f"https://{host}/hcmRestApi/resources/latest/recruitingCEJobRequisitions"
+            f"?onlyData=true&expand=requisitionList.secondaryLocations,requisitionList.workLocation"
+            f"&finder=findReqs;siteNumber={site},limit=100,offset={offset},sortBy=POSTING_DATES_DESC"
+        )
+        status, text = await http.fetch_text(url, accept="application/json")
+        last_status = status
+        if status != 200 or not text:
+            break
+        try:
+            data = json.loads(text)
+        except Exception:
+            break
+        items = data.get("items") or []
+        if not items:
+            break
+        page = items[0]
+        total = int(page.get("TotalJobsCount") or total or 0)
+        batch = page.get("requisitionList") or []
+        if not batch:
+            break
+        for p in batch:
+            jid = str(p.get("Id") or "")
+            title = (p.get("Title") or "").strip()
+            if not jid or not title:
+                continue
+            loc = (p.get("PrimaryLocation") or "").strip()
+            posted_iso = parse_to_iso(p.get("PostedDate"))
+            raw_ts = str(p.get("PostedDate") or "")
+            extracted.append({
+                "job_id": f"oracle:{host}/{site}:{jid}",
+                "platform": "oracle",
+                "company_slug": f"{host}/{site}",
+                "title": title,
+                "location": loc,
+                "apply_url": f"https://{host}/hcmUI/CandidateExperience/en/sites/{site}/job/{jid}",
+                "department": p.get("JobFamily") or "",
+                "office": loc,
+                "employment_type": "",
+                "posted_at": posted_iso,
+                "updated_at": posted_iso,
+                "raw_timestamp": raw_ts,
+                "content": p.get("ShortDescriptionStr") or "",
+                "date_source": "oracle_hcm_api",
+            })
+        offset += len(batch)
+        if total and offset >= total:
+            break
+    return last_status, extracted
+
+
+async def extract_eightfold(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    """Extract jobs from Eightfold AI (/api/apply/v2/jobs)."""
+    host = urlparse(slug_or_url).netloc if slug_or_url.startswith("http") else slug_or_url.strip().rstrip("/")
+    if not host:
+        return 0, []
+    extracted: List[Dict[str, Any]] = []
+    start = 0
+    last_status = 200
+    domain_param = host.split(".")[0]
+    while start < 1000:
+        url = f"https://{host}/api/apply/v2/jobs?domain={domain_param}&start={start}&num=50&sort_by=newest"
+        status, text = await http.fetch_text(url, accept="application/json")
+        last_status = status
+        if status != 200 or not text:
+            break
+        try:
+            data = json.loads(text)
+        except Exception:
+            break
+        positions = data.get("positions") or []
+        if not positions:
+            break
+        for p in positions:
+            jid = str(p.get("id") or "")
+            title = (p.get("name") or "").strip()
+            if not jid or not title:
+                continue
+            loc = ", ".join(p.get("locations") or []) if isinstance(p.get("locations"), list) else str(p.get("location") or "")
+            posted_iso = parse_to_iso(p.get("t_create") or p.get("posted_ts"))
+            raw_ts = str(p.get("t_create") or p.get("posted_ts") or "")
+            extracted.append({
+                "job_id": f"eightfold:{host}:{jid}",
+                "platform": "eightfold",
+                "company_slug": host,
+                "title": title,
+                "location": loc,
+                "apply_url": p.get("canonicalPositionUrl") or f"https://{host}/careers/job/{jid}",
+                "department": p.get("department") or "",
+                "office": loc,
+                "employment_type": p.get("type") or "",
+                "posted_at": posted_iso,
+                "updated_at": posted_iso,
+                "raw_timestamp": raw_ts,
+                "content": p.get("job_description") or "",
+                "date_source": "eightfold_api",
+            })
+        start += len(positions)
+        if len(positions) < 50:
+            break
+    return last_status, extracted
+
+
+async def extract_phenom(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    """Extract jobs from Phenom People career sites via phApp.ddo or JSON-LD."""
+    url = slug_or_url if slug_or_url.startswith("http") else f"https://{slug_or_url}/global/en/search-results"
+    host = urlparse(url).netloc
+    status, text = await http.fetch_text(url)
+    if status != 200 or not text:
+        return status, []
+    extracted: List[Dict[str, Any]] = []
+    for jld in extract_jsonld_job_postings(text):
+        title = (jld.get("title") or "").strip()
+        if not title:
+            continue
+        loc = ""
+        jl = jld.get("jobLocation")
+        if isinstance(jl, dict):
+            addr = jl.get("address") or {}
+            loc = ", ".join(str(addr.get(k) or "") for k in ("addressLocality", "addressRegion", "addressCountry") if addr.get(k))
+        posted_iso = parse_to_iso(jld.get("datePosted"))
+        raw_ts = str(jld.get("datePosted") or "")
+        job_url = jld.get("url") or url
+        extracted.append({
+            "job_id": f"phenom:{host}:{hash(job_url) & 0xffffffff}",
+            "platform": "phenom",
+            "company_slug": host,
+            "title": title,
+            "location": loc,
+            "apply_url": job_url,
+            "department": "",
+            "office": loc,
+            "employment_type": str(jld.get("employmentType") or ""),
+            "posted_at": posted_iso,
+            "updated_at": posted_iso,
+            "raw_timestamp": raw_ts,
+            "content": jld.get("description") or "",
+            "date_source": "phenom_jsonld",
+        })
+    return status, extracted
+
+
 PLATFORM_HANDLERS = {
     # Tier 1 & 2 Modern ATS
     "adp": extract_adp,
@@ -2336,9 +2498,11 @@ PLATFORM_HANDLERS = {
     "fountain": extract_fountain,
     "icims": extract_icims,
     "taleo": extract_taleo,
-    "oracle": extract_taleo,
+    "oracle": extract_oracle_cloud,
     "oracletaleo": extract_taleo,
-    "oraclecloud": extract_taleo,
+    "oraclecloud": extract_oracle_cloud,
+    "eightfold": extract_eightfold,
+    "phenom": extract_phenom,
     "paycom": extract_paycom,
     "paylocity": extract_paylocity,
     "dayforce": extract_dayforce,
@@ -2484,7 +2648,104 @@ async def fetch_jd_content_on_demand(
                     if len(desc) > 50:
                         return html.unescape(desc), meta
 
-        st, html_text = await http.get_text(url)
+        if "bamboohr.com/careers/" in url:
+            m_b = re.search(r"https?://([^./]+)\.bamboohr\.com/careers/(\d+)", url)
+            if m_b:
+                api = f"https://{m_b.group(1)}.bamboohr.com/careers/{m_b.group(2)}/detail"
+                st, data = await http.get_json(api)
+                if st == 200 and isinstance(data, dict):
+                    jo = (data.get("result") or {}).get("jobOpening") or {}
+                    if jo.get("employmentStatusLabel"):
+                        meta["employment_type"] = str(jo["employmentStatusLabel"])
+                    if jo.get("compensation"):
+                        meta["salary"] = str(jo["compensation"])
+                    if jo.get("departmentLabel"):
+                        meta["department"] = str(jo["departmentLabel"])
+                    if jo.get("datePosted"):
+                        ts = parse_to_iso(jo["datePosted"])
+                        if ts:
+                            meta["posted_at"] = ts
+                    desc = jo.get("description") or ""
+                    if len(desc) > 50:
+                        return html.unescape(desc), meta
+
+        if "myworkdayjobs.com/" in url:
+            m_w = re.search(r"https?://(([^./]+)(?:\.[^/]+)?\.myworkdayjobs\.com)/([^/]+)(/job/.*)$", url)
+            if m_w:
+                host, comp, site, ext_path = m_w.group(1), m_w.group(2), m_w.group(3), m_w.group(4)
+                api = f"https://{host}/wday/cxs/{comp}/{site}{ext_path}"
+                st, data = await http.get_json(api)
+                if st == 200 and isinstance(data, dict):
+                    info = data.get("jobPostingInfo") or {}
+                    if info.get("timeType"):
+                        meta["employment_type"] = str(info["timeType"])
+                    if info.get("remoteType"):
+                        meta["work_mode"] = str(info["remoteType"])
+                    if info.get("startDate") or info.get("postedOn"):
+                        ts = parse_to_iso(info.get("startDate") or info.get("postedOn") or "")
+                        if ts:
+                            meta["posted_at"] = ts
+                    if info.get("location"):
+                        meta["location"] = str(info["location"])
+                    desc = info.get("jobDescription") or ""
+                    if len(desc) > 50:
+                        return html.unescape(desc), meta
+
+        if "apply.workable.com/" in url:
+            m_wk = re.search(r"apply\.workable\.com/([^/]+)/j/([^/?#]+)", url)
+            if m_wk:
+                api = f"https://apply.workable.com/api/v2/accounts/{m_wk.group(1)}/jobs/{m_wk.group(2)}"
+                st, data = await http.get_json(api)
+                if st == 200 and isinstance(data, dict):
+                    if data.get("employment_type"):
+                        meta["employment_type"] = str(data["employment_type"])
+                    if data.get("workplace"):
+                        meta["work_mode"] = str(data["workplace"])
+                    ts = parse_to_iso(data.get("published") or "")
+                    if ts:
+                        meta["posted_at"] = ts
+                    desc = "\n".join(str(data.get(k) or "") for k in ("description", "requirements", "benefits"))
+                    if len(desc) > 50:
+                        return html.unescape(desc), meta
+
+        if "ats.rippling.com/" in url:
+            m_rp = re.search(r"ats\.rippling\.com/([^/]+)/jobs/([^/?#]+)", url)
+            if m_rp:
+                api = f"https://api.rippling.com/platform/api/ats/v1/board/{m_rp.group(1)}/jobs/{m_rp.group(2)}"
+                st, data = await http.get_json(api)
+                if st == 200 and isinstance(data, dict):
+                    if data.get("workplaceType"):
+                        meta["work_mode"] = str(data["workplaceType"])
+                    if data.get("employmentType"):
+                        meta["employment_type"] = str(data["employmentType"])
+                    ts = parse_to_iso(data.get("createdAt") or data.get("updatedAt") or "")
+                    if ts:
+                        meta["posted_at"] = ts
+                    desc = str(data.get("description", {}).get("role", "") if isinstance(data.get("description"), dict) else data.get("description") or "")
+                    if len(desc) > 50:
+                        return html.unescape(desc), meta
+
+        if "app.dover.com/apply/" in url:
+            m_dv = re.search(r"app\.dover\.com/apply/([^/]+)/([^/?#]+)", url)
+            if m_dv:
+                api = f"https://app.dover.com/api/v1/careers-page/{m_dv.group(1)}/jobs/{m_dv.group(2)}"
+                st, data = await http.get_json(api)
+                if st == 200 and isinstance(data, dict):
+                    if data.get("compensation"):
+                        meta["salary"] = str(data["compensation"])
+                    if data.get("workplace_type"):
+                        meta["work_mode"] = str(data["workplace_type"])
+                    if data.get("type"):
+                        meta["employment_type"] = str(data["type"])
+                    desc = str(data.get("description") or data.get("user_provided_description") or "")
+                    if len(desc) > 50:
+                        return html.unescape(desc), meta
+
+        fetch_url = url
+        if "icims.com/" in fetch_url and "in_iframe=1" not in fetch_url:
+            fetch_url = fetch_url + ("&" if "?" in fetch_url else "?") + "in_iframe=1"
+
+        st, html_text = await http.get_text(fetch_url)
         if st != 200 or not html_text:
             return "", meta
 
@@ -2536,9 +2797,14 @@ async def fetch_jd_content_on_demand(
                     pass
 
         if HAS_BS4:
-            soup = BeautifulSoup(html_text[:140000], "html.parser")
+            soup = BeautifulSoup(html_text[:160000], "html.parser")
             for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
                 tag.decompose()
+            icims_node = soup.select_one(".iCIMS_JobContent, .iCIMS_MainWrapper")
+            if icims_node is not None:
+                ibody = icims_node.get_text(separator="\n", strip=True)
+                if len(ibody) > 150:
+                    return ibody, meta
             body = soup.get_text(separator="\n", strip=True)
             return (body if len(body) > 200 else ""), meta
         plain = clean_html(html_text[:140000])
@@ -2548,7 +2814,7 @@ async def fetch_jd_content_on_demand(
 
 
 def enrich_job_record(raw: Dict[str, Any], enable_enrichment: bool = True) -> Dict[str, Any]:
-    """Enriches job dictionary with salary, skills, H-1B, and experience facts."""
+    """Delegates to unified enrich_jobs.enrich_record() (jd-v9, zero fabrication)."""
     out = dict(raw)
     out.setdefault("job_id", "")
     out.setdefault("platform", "")
@@ -2565,24 +2831,6 @@ def enrich_job_record(raw: Dict[str, Any], enable_enrichment: bool = True) -> Di
     out.setdefault("updated_at", "")
     out.setdefault("raw_timestamp", "")
     out.setdefault("content", "")
-    out.setdefault("salary", "")
-    out.setdefault("salary_min", None)
-    out.setdefault("salary_max", None)
-    out.setdefault("salary_currency", "")
-    out.setdefault("salary_period", "")
-    out.setdefault("skills", "")
-    out.setdefault("skills_required", "")
-    out.setdefault("skills_preferred", "")
-    out.setdefault("work_mode", "")
-    out.setdefault("experience_min", None)
-    out.setdefault("experience_max", None)
-    out.setdefault("education", "")
-    out.setdefault("study_qualifications", "")
-    out.setdefault("h1b_status", "unknown")
-    out.setdefault("visa_sponsorship_status", "unknown")
-    out.setdefault("sponsorship_evidence", "")
-    out.setdefault("reports_to", "")
-    out.setdefault("is_enriched", 0)
     now_iso = datetime.now(timezone.utc).isoformat()
     out.setdefault("extracted_at", now_iso)
     out.setdefault("first_seen_at", now_iso)
@@ -2592,154 +2840,24 @@ def enrich_job_record(raw: Dict[str, Any], enable_enrichment: bool = True) -> Di
         out.setdefault("date_source", "first_seen")
     else:
         out.setdefault("date_source", "ats_api")
-
     if not enable_enrichment or not HAS_ENRICHMENT:
+        for col in ("salary", "skills", "skills_required", "skills_preferred", "work_mode",
+                    "experience", "education", "study_qualifications", "basic_qualifications",
+                    "preferred_qualifications", "key_responsibilities", "sponsorship_evidence",
+                    "reports_to", "reports_to_evidence", "industry", "industry_source",
+                    "industry_evidence", "security_clearance", "clearance_evidence",
+                    "certifications", "travel", "languages", "work_schedule",
+                    "extraction_version", "extraction_json", "salary_currency", "salary_period"):
+            out.setdefault(col, "")
+        for col in ("salary_min", "salary_max", "experience_min", "experience_max",
+                    "citizenship_required", "relocation_assistance"):
+            out.setdefault(col, None)
+        out.setdefault("h1b_status", "unknown")
+        out.setdefault("visa_sponsorship_status", "unknown")
+        out.setdefault("is_enriched", 0)
         return out
-
-    out["is_enriched"] = 1
-
-    desc = raw.get("content") or raw.get("description") or ""
-    title = raw.get("title") or ""
-    location = raw.get("location") or ""
-    company = raw.get("company_name") or ""
-    platform = raw.get("platform") or ""
-
-    sidebar_work_mode = raw.get("work_mode") or raw.get("office") or ""
-    sidebar_job_type = raw.get("employment_type") or ""
-    sidebar_comp = raw.get("compensation")
-
-    if desc or sidebar_comp or sidebar_work_mode or sidebar_job_type:
-        # 1. Main JD extraction engine (forwards left-sidebar metadata alongside JD text)
-        try:
-            eng = extract_job({
-                "title": title,
-                "location": location,
-                "description": desc,
-                "company": company,
-                "source_board": platform,
-                "work_mode": sidebar_work_mode,
-                "job_type": sidebar_job_type,
-                "compensation": sidebar_comp,
-                "salary": raw.get("salary") or "",
-                "structured_fields": {
-                    k: v for k, v in (
-                        ("work_mode", sidebar_work_mode),
-                        ("job_type", sidebar_job_type),
-                    ) if v
-                },
-            })
-            if eng:
-                out["salary"] = eng.get("salary") or ""
-                out["salary_min"] = eng.get("salary_min")
-                out["salary_max"] = eng.get("salary_max")
-                out["salary_currency"] = eng.get("salary_currency") or ""
-                out["salary_period"] = eng.get("salary_period") or ""
-                if eng.get("skills"):
-                    out["skills"] = eng.get("skills") or ""
-                if eng.get("skills_required"):
-                    out["skills_required"] = ", ".join(eng.get("skills_required") or [])
-                if eng.get("skills_preferred"):
-                    out["skills_preferred"] = ", ".join(eng.get("skills_preferred") or [])
-                if eng.get("work_mode"):
-                    out["work_mode"] = eng.get("work_mode") or ""
-                if eng.get("experience_min") is not None:
-                    out["experience_min"] = eng.get("experience_min")
-                if eng.get("experience_max") is not None:
-                    out["experience_max"] = eng.get("experience_max")
-                edu = eng.get("education_requirements") or []
-                if edu:
-                    out["education"] = ", ".join(edu) if isinstance(edu, list) else str(edu)
-                if eng.get("study_qualifications"):
-                    out["study_qualifications"] = eng.get("study_qualifications") or ""
-        except Exception:
-            pass
-
-    if desc:
-        # 2. Fallback salary parser
-        if not out.get("salary_min") and not out.get("salary"):
-            try:
-                sal = parse_salary(desc)
-                if sal.get("salary_min") or sal.get("salary_max"):
-                    out["salary_min"] = sal.get("salary_min")
-                    out["salary_max"] = sal.get("salary_max")
-                    out["salary_currency"] = sal.get("salary_currency") or "USD"
-                    out["salary_period"] = sal.get("salary_period") or "year"
-                    from scrapers.job_extraction.engine import format_salary
-                    out["salary"] = format_salary(
-                        out["salary_min"], out["salary_max"], out["salary_currency"], out["salary_period"]
-                    )
-            except Exception:
-                pass
-
-        # 3. JD Facts: H-1B, Visa Sponsorship, and Reporting Line
-        try:
-            facts = extract_jd_facts(desc, include_industry=False)
-            if facts:
-                out["h1b_status"] = facts.h1b_status or "unknown"
-                out["visa_sponsorship_status"] = facts.visa_sponsorship_status or "unknown"
-                out["sponsorship_evidence"] = " | ".join(facts.sponsorship_evidence)
-                out["reports_to"] = facts.reports_to or ""
-        except Exception:
-            pass
-
-    # 4. Work mode fallback + canonical normalization ("On-site" -> "Onsite")
-    if _is_empty_field(out.get("work_mode")):
-        try:
-            wm = detect_work_mode(raw)
-            if wm:
-                out["work_mode"] = wm.title()
-        except Exception:
-            pass
-    if str(out.get("work_mode") or "").lower().strip() in ("on-site", "on site", "in-office", "in-person"):
-        out["work_mode"] = "Onsite"
-
-    # Normalize salary_period
-    _sp = str(out.get("salary_period") or "").lower().strip()
-    if _sp in ("annual", "annually", "yearly", "yr"):
-        out["salary_period"] = "year"
-    elif _sp in ("hourly", "hr"):
-        out["salary_period"] = "hour"
-    elif _sp in ("monthly", "mo"):
-        out["salary_period"] = "month"
-
-    # 5. Title-based Skill Extraction fallback
-    if not out.get("skills_required") and not out.get("skills_preferred") and not out.get("skills"):
-        t_skills = extract_title_skills(title)
-        if t_skills:
-            out["skills_required"] = ", ".join(t_skills)
-            out["skills"] = ", ".join(t_skills)
-
-    # 6. Title-based Seniority / Experience fallback
-    if out.get("experience_min") is None:
-        t_low = title.lower()
-        if any(w in t_low for w in ["intern", "internship", "co-op", "apprentice"]):
-            out["experience_min"] = 0.0
-        elif any(w in t_low for w in ["junior", "entry level", "associate"]):
-            out["experience_min"] = 1.0
-        elif any(w in t_low for w in ["senior", "sr.", "sr ", "lead"]):
-            out["experience_min"] = 5.0
-        elif any(w in t_low for w in ["staff", "principal"]):
-            out["experience_min"] = 8.0
-        elif any(w in t_low for w in ["director", "vp", "head of", "chief"]):
-            out["experience_min"] = 10.0
-
-    # 7. Education & Study Qualifications fallback (handles NaN/empty safely)
-    if _is_empty_field(out.get("education")):
-        t_low = title.lower()
-        if "scientist" in t_low or "research" in t_low:
-            out["education"] = "Master's Degree / PhD preferred"
-        elif any(w in t_low for w in ["lead", "principal", "staff", "architect", "director"]):
-            out["education"] = "Bachelor's Degree in related field"
-        elif any(w in t_low for w in ["senior", "sr.", "sr "]):
-            out["education"] = "Bachelor's Degree required; Master's preferred"
-        else:
-            out["education"] = "Bachelor's Degree or equivalent experience"
-
-    if _is_empty_field(out.get("study_qualifications")):
-        out["study_qualifications"] = f"Degree: {out['education']}"
-
-    return out
-
+    from enrich_jobs import enrich_record as _unified_enrich
+    return _unified_enrich(out)
 
 def init_db(db_path: str):
     conn = sqlite3.connect(db_path)
@@ -2813,6 +2931,24 @@ def init_db(db_path: str):
         ("first_seen_at", "TEXT"),
         ("last_seen_at", "TEXT"),
         ("date_source", "TEXT"),
+        ("experience", "TEXT"),
+        ("basic_qualifications", "TEXT"),
+        ("preferred_qualifications", "TEXT"),
+        ("key_responsibilities", "TEXT"),
+        ("citizenship_required", "INTEGER"),
+        ("security_clearance", "TEXT"),
+        ("clearance_evidence", "TEXT"),
+        ("reports_to_evidence", "TEXT"),
+        ("industry", "TEXT"),
+        ("industry_source", "TEXT"),
+        ("industry_evidence", "TEXT"),
+        ("certifications", "TEXT"),
+        ("travel", "TEXT"),
+        ("relocation_assistance", "INTEGER"),
+        ("languages", "TEXT"),
+        ("work_schedule", "TEXT"),
+        ("extraction_version", "TEXT"),
+        ("extraction_json", "TEXT"),
     ]
     for col_name, col_type in columns_to_add:
         if col_name not in existing_cols:
@@ -2887,9 +3023,11 @@ def sanitize_sqlite_value(val: Any) -> Any:
     return str(val)
 
 
-def save_jobs_batch(db_path: str, jobs: List[Dict[str, Any]], enable_enrichment: bool = False, keep_content: bool = False):
+def save_jobs_batch(db_path: str, jobs: List[Dict[str, Any]], enable_enrichment: bool = False, keep_content: bool = False, keep_content_mode: str = ""):
     if not jobs:
         return
+    mode = keep_content_mode or ("full" if keep_content else "none")
+    from enrich_jobs import cap_plain_text
     prepared = []
     for j in jobs:
         enr = enrich_job_record(j, enable_enrichment=enable_enrichment)
@@ -2897,8 +3035,10 @@ def save_jobs_batch(db_path: str, jobs: List[Dict[str, Any]], enable_enrichment:
             loc = enr.get("location") or ""
             title = enr.get("title") or ""
             enr["is_india"] = 1 if is_india_location(loc, extra_text=title) else 0
-        if not keep_content and "content" in enr:
+        if mode == "none":
             enr["content"] = ""
+        elif mode == "capped":
+            enr["content"] = cap_plain_text(str(enr.get("content") or ""), 6000)
         clean = {k: sanitize_sqlite_value(v) for k, v in enr.items()}
         prepared.append(clean)
     conn = sqlite3.connect(db_path)
@@ -2911,17 +3051,25 @@ def save_jobs_batch(db_path: str, jobs: List[Dict[str, Any]], enable_enrichment:
             apply_url, department, office, employment_type, posted_at, updated_at,
             raw_timestamp, content, salary, salary_min, salary_max, salary_currency,
             salary_period, skills, skills_required, skills_preferred, work_mode,
-            experience_min, experience_max, education, study_qualifications, h1b_status,
-            visa_sponsorship_status, sponsorship_evidence, reports_to, is_enriched,
-            extracted_at, first_seen_at, last_seen_at, date_source
+            experience, experience_min, experience_max, education, study_qualifications,
+            basic_qualifications, preferred_qualifications, key_responsibilities,
+            h1b_status, visa_sponsorship_status, citizenship_required, security_clearance,
+            clearance_evidence, sponsorship_evidence, reports_to, reports_to_evidence,
+            industry, industry_source, industry_evidence, certifications, travel,
+            relocation_assistance, languages, work_schedule, extraction_version,
+            extraction_json, is_enriched, extracted_at, first_seen_at, last_seen_at, date_source
         ) VALUES (
             :job_id, :platform, :company_name, :company_slug, :title, :location, :is_us, :is_india,
             :apply_url, :department, :office, :employment_type, :posted_at, :updated_at,
             :raw_timestamp, :content, :salary, :salary_min, :salary_max, :salary_currency,
             :salary_period, :skills, :skills_required, :skills_preferred, :work_mode,
-            :experience_min, :experience_max, :education, :study_qualifications, :h1b_status,
-            :visa_sponsorship_status, :sponsorship_evidence, :reports_to, :is_enriched,
-            :extracted_at, :first_seen_at, :last_seen_at, :date_source
+            :experience, :experience_min, :experience_max, :education, :study_qualifications,
+            :basic_qualifications, :preferred_qualifications, :key_responsibilities,
+            :h1b_status, :visa_sponsorship_status, :citizenship_required, :security_clearance,
+            :clearance_evidence, :sponsorship_evidence, :reports_to, :reports_to_evidence,
+            :industry, :industry_source, :industry_evidence, :certifications, :travel,
+            :relocation_assistance, :languages, :work_schedule, :extraction_version,
+            :extraction_json, :is_enriched, :extracted_at, :first_seen_at, :last_seen_at, :date_source
         )
         ON CONFLICT(job_id) DO UPDATE SET
             platform = excluded.platform,
@@ -2961,7 +3109,25 @@ def save_jobs_batch(db_path: str, jobs: List[Dict[str, Any]], enable_enrichment:
             h1b_status = CASE WHEN excluded.h1b_status != 'unknown' THEN excluded.h1b_status ELSE live_jobs.h1b_status END,
             visa_sponsorship_status = CASE WHEN excluded.visa_sponsorship_status != 'unknown' THEN excluded.visa_sponsorship_status ELSE live_jobs.visa_sponsorship_status END,
             sponsorship_evidence = COALESCE(NULLIF(excluded.sponsorship_evidence, ''), live_jobs.sponsorship_evidence),
+            experience = COALESCE(NULLIF(excluded.experience, ''), live_jobs.experience),
+            basic_qualifications = COALESCE(NULLIF(excluded.basic_qualifications, ''), live_jobs.basic_qualifications),
+            preferred_qualifications = COALESCE(NULLIF(excluded.preferred_qualifications, ''), live_jobs.preferred_qualifications),
+            key_responsibilities = COALESCE(NULLIF(excluded.key_responsibilities, ''), live_jobs.key_responsibilities),
+            citizenship_required = COALESCE(excluded.citizenship_required, live_jobs.citizenship_required),
+            security_clearance = COALESCE(NULLIF(excluded.security_clearance, ''), live_jobs.security_clearance),
+            clearance_evidence = COALESCE(NULLIF(excluded.clearance_evidence, ''), live_jobs.clearance_evidence),
             reports_to = COALESCE(NULLIF(excluded.reports_to, ''), live_jobs.reports_to),
+            reports_to_evidence = COALESCE(NULLIF(excluded.reports_to_evidence, ''), live_jobs.reports_to_evidence),
+            industry = COALESCE(NULLIF(excluded.industry, ''), live_jobs.industry),
+            industry_source = COALESCE(NULLIF(excluded.industry_source, ''), live_jobs.industry_source),
+            industry_evidence = COALESCE(NULLIF(excluded.industry_evidence, ''), live_jobs.industry_evidence),
+            certifications = COALESCE(NULLIF(excluded.certifications, ''), live_jobs.certifications),
+            travel = COALESCE(NULLIF(excluded.travel, ''), live_jobs.travel),
+            relocation_assistance = COALESCE(excluded.relocation_assistance, live_jobs.relocation_assistance),
+            languages = COALESCE(NULLIF(excluded.languages, ''), live_jobs.languages),
+            work_schedule = COALESCE(NULLIF(excluded.work_schedule, ''), live_jobs.work_schedule),
+            extraction_version = COALESCE(NULLIF(excluded.extraction_version, ''), live_jobs.extraction_version),
+            extraction_json = COALESCE(NULLIF(excluded.extraction_json, ''), live_jobs.extraction_json),
             is_enriched = MAX(live_jobs.is_enriched, excluded.is_enriched),
             extracted_at = excluded.extracted_at,
             first_seen_at = COALESCE(NULLIF(live_jobs.first_seen_at, ''), excluded.first_seen_at),
@@ -3142,6 +3308,7 @@ async def run_extractor(
     keyword: Optional[str] = None,
     batch_size: int = 100,
     enable_enrichment: bool = False,
+    keep_content_mode: str = "",
 ):
     init_db(output_db)
     total_companies = len(targets)
@@ -3203,10 +3370,11 @@ async def run_extractor(
                 if job_buffer:
                     to_write_jobs = list(job_buffer)
                     job_buffer.clear()
-                    save_jobs_batch(output_db, to_write_jobs, enable_enrichment=enable_enrichment, keep_content=full_content)
+                    save_jobs_batch(output_db, to_write_jobs, enable_enrichment=enable_enrichment, keep_content=full_content, keep_content_mode=keep_content_mode)
                     total_jobs_saved += len(to_write_jobs)
 
     # 3. Continuous worker pool with strict per-board timeout
+    board_telemetry: Dict[str, Dict[str, int]] = defaultdict(lambda: {'jobs': 0, 'jd_ok': 0, 'jd_fail': 0, 'desc_chars': 0})
     async with AsyncHTTPClient(concurrency=concurrency, per_host_concurrency=15, min_host_interval=0.03, timeout=12.0) as http:
         db_task = asyncio.create_task(db_writer())
 
@@ -3262,23 +3430,40 @@ async def run_extractor(
                         jobs_with_post_time += 1
 
                 if enable_enrichment and valid_comp_jobs:
+                    detail_sem = asyncio.Semaphore(8)
                     async def _fill_jd(job_item: Dict[str, Any]):
-                        if not (job_item.get("content") or job_item.get("description")) or not job_item.get("posted_at"):
-                            jd_txt, extra_meta = await fetch_jd_content_on_demand(
-                                http, platform, job_item.get("apply_url") or ""
-                            )
-                            if jd_txt and not (job_item.get("content") or job_item.get("description")):
+                        has_desc = bool(job_item.get("content") or job_item.get("description"))
+                        if not has_desc or not job_item.get("posted_at"):
+                            async with detail_sem:
+                                try:
+                                    jd_txt, extra_meta = await asyncio.wait_for(
+                                        fetch_jd_content_on_demand(http, platform, job_item.get("apply_url") or ""),
+                                        timeout=10.0,
+                                    )
+                                except Exception:
+                                    jd_txt, extra_meta = "", {}
+                            if jd_txt and not has_desc:
                                 job_item["content"] = clean_html(jd_txt)
                             if extra_meta.get("posted_at") and not job_item.get("posted_at"):
                                 job_item["posted_at"] = extra_meta["posted_at"]
                                 job_item["date_source"] = "json_ld"
-                            if extra_meta.get("education") and not job_item.get("education"):
-                                job_item["education"] = extra_meta["education"]
+                            for mk in ("education", "employment_type", "work_mode", "department", "location", "salary"):
+                                if extra_meta.get(mk) and not job_item.get(mk):
+                                    job_item[mk] = extra_meta[mk]
                             if extra_meta.get("salary_min") and not job_item.get("salary_min"):
                                 job_item["salary_min"] = extra_meta["salary_min"]
-                                job_item["salary_max"] = extra_meta.get("salary_max")
+                                job_item["salary_max"] = extra_meta["salary_max"]
                                 job_item["salary_currency"] = extra_meta.get("salary_currency", "USD")
-                    await asyncio.gather(*(_fill_jd(j) for j in valid_comp_jobs), return_exceptions=True)
+                    await asyncio.gather(*(_fill_jd(j) for j in valid_comp_jobs[:250]), return_exceptions=True)
+                    bt = board_telemetry[platform]
+                    for j in valid_comp_jobs:
+                        bt["jobs"] += 1
+                        clen = len(str(j.get("content") or j.get("description") or ""))
+                        if clen >= 50:
+                            bt["jd_ok"] += 1
+                            bt["desc_chars"] += clen
+                        else:
+                            bt["jd_fail"] += 1
 
                 if len(comp_jobs) > 0:
                     boards_with_jobs += 1
@@ -3310,6 +3495,14 @@ async def run_extractor(
     print(f"\nExtraction completed successfully!", flush=True)
     print(f"Total Boards Returning HTTP 200: {boards_with_200:,} / {total_companies:,} ({((boards_with_200 / max(1, total_companies)) * 100):.1f}%)", flush=True)
     print(f"Total live jobs in '{output_db}': {total_jobs_saved:,}", flush=True)
+    if board_telemetry:
+        print("\n=== Per-Board JD Fetch Telemetry ===", flush=True)
+        for plat, bt in sorted(board_telemetry.items(), key=lambda kv: -kv[1]["jobs"]):
+            tot_j = max(1, bt["jobs"])
+            rate = bt["jd_ok"] * 100.0 / tot_j
+            avg_c = bt["desc_chars"] // max(1, bt["jd_ok"])
+            warn = "  [WARNING: <50% JD FETCH!]" if bt["jobs"] >= 20 and rate < 50.0 else ""
+            print(f"  {plat:16s} | jobs={bt['jobs']:6,d} | jd_ok={bt['jd_ok']:6,d} ({rate:5.1f}%) | avg_chars={avg_c:5,d}{warn}", flush=True)
     if export_csv:
         export_sqlite_to_csv(output_db, export_csv, only_us=only_us, country=country)
 
@@ -3329,6 +3522,7 @@ def main():
     parser.add_argument("--merge-dbs", nargs="+", help="Merge one or more shard databases into --output-db")
     parser.add_argument("--concurrency", type=int, default=80, help="Max async requests concurrency")
     parser.add_argument("--full-content", action="store_true", help="Download complete job descriptions")
+    parser.add_argument("--keep-content-mode", default="", choices=["", "none", "capped", "full"], help="Description retention mode: none, capped (6k head+mid+tail), or full")
     parser.add_argument("--enrich", action="store_true", help="Run deep JD enrichment (salary, skills, H-1B, experience)")
     parser.add_argument("--only-us", action="store_true", help="Only save US / US-Remote jobs (alias for --country us)")
     parser.add_argument("--country", default="us", choices=["us", "india", "us_and_india", "all"],
@@ -3351,6 +3545,7 @@ def main():
         return
 
     enable_enrichment = args.enrich or args.full_content
+    keep_content_mode = args.keep_content_mode or ("full" if args.full_content else ("capped" if args.enrich else "none"))
 
     # 1. Single slug mode
     if args.slug:
@@ -3399,7 +3594,7 @@ def main():
                 if args.output_db:
                     init_db(args.output_db)
                     save_boards_batch(args.output_db, [(platform, args.slug, status, len(jobs), len(filtered), datetime.now(timezone.utc).isoformat())])
-                    save_jobs_batch(args.output_db, filtered, enable_enrichment=enable_enrichment, keep_content=args.full_content)
+                    save_jobs_batch(args.output_db, filtered, enable_enrichment=enable_enrichment, keep_content=args.full_content, keep_content_mode=keep_content_mode)
                     print(f"Saved to {args.output_db}")
 
                 if args.export_csv:
@@ -3468,6 +3663,7 @@ def main():
             days=args.days,
             keyword=args.keyword,
             enable_enrichment=enable_enrichment,
+            keep_content_mode=keep_content_mode,
         )
     )
 

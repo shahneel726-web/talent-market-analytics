@@ -26,10 +26,13 @@ PUBLIC_JOBS_COLUMNS = (
     "salary", "salary_min", "salary_max", "salary_currency", "salary_period",
     "posted_at", "source_board",
     "basic_qualifications", "preferred_qualifications", "key_responsibilities",
+    "h1b_status", "visa_sponsorship_status",
     "extraction", "job_url", "apply_url",
 )
 
 _PUBLIC_THIN = "(nullif(EXCLUDED.description, '') IS NULL AND nullif(jobs.description, '') IS NOT NULL)"
+_PUBLIC_NON_UNKNOWN_H1B = "(EXCLUDED.h1b_status IS NOT NULL AND EXCLUDED.h1b_status NOT IN ('', 'unknown'))"
+_PUBLIC_NON_UNKNOWN_VISA = "(EXCLUDED.visa_sponsorship_status IS NOT NULL AND EXCLUDED.visa_sponsorship_status NOT IN ('', 'unknown'))"
 
 PUBLIC_JOBS_CONFLICT = f"""
 ON CONFLICT (id) DO UPDATE SET
@@ -43,8 +46,12 @@ ON CONFLICT (id) DO UPDATE SET
   is_remote=CASE WHEN {_PUBLIC_THIN} THEN coalesce(EXCLUDED.is_remote, jobs.is_remote) ELSE EXCLUDED.is_remote END,
   job_type=CASE WHEN {_PUBLIC_THIN} THEN coalesce(nullif(EXCLUDED.job_type, ''), jobs.job_type) ELSE EXCLUDED.job_type END,
   posted_at=LEAST(jobs.posted_at, EXCLUDED.posted_at),
-  description=CASE WHEN {_PUBLIC_THIN} THEN jobs.description ELSE EXCLUDED.description END,
-  extraction=CASE WHEN {_PUBLIC_THIN} THEN jobs.extraction ELSE EXCLUDED.extraction END,
+  description=CASE WHEN {_PUBLIC_THIN} THEN jobs.description
+                   WHEN jobs.description IS DISTINCT FROM EXCLUDED.description THEN EXCLUDED.description
+                   ELSE jobs.description END,
+  extraction=CASE WHEN {_PUBLIC_THIN} THEN jobs.extraction
+                  WHEN jobs.extraction IS DISTINCT FROM EXCLUDED.extraction THEN EXCLUDED.extraction
+                  ELSE jobs.extraction END,
   skills_required=CASE WHEN {_PUBLIC_THIN} THEN jobs.skills_required ELSE EXCLUDED.skills_required END,
   skills_preferred=CASE WHEN {_PUBLIC_THIN} THEN jobs.skills_preferred ELSE EXCLUDED.skills_preferred END,
   experience_min=CASE WHEN {_PUBLIC_THIN} THEN jobs.experience_min ELSE EXCLUDED.experience_min END,
@@ -55,6 +62,17 @@ ON CONFLICT (id) DO UPDATE SET
   salary_max=CASE WHEN {_PUBLIC_THIN} THEN jobs.salary_max ELSE EXCLUDED.salary_max END,
   salary_currency=CASE WHEN {_PUBLIC_THIN} THEN jobs.salary_currency ELSE EXCLUDED.salary_currency END,
   salary_period=CASE WHEN {_PUBLIC_THIN} THEN jobs.salary_period ELSE EXCLUDED.salary_period END,
+  basic_qualifications=CASE WHEN {_PUBLIC_THIN} THEN jobs.basic_qualifications
+                            WHEN nullif(EXCLUDED.basic_qualifications, '') IS NOT NULL AND jobs.basic_qualifications IS DISTINCT FROM EXCLUDED.basic_qualifications THEN EXCLUDED.basic_qualifications
+                            ELSE jobs.basic_qualifications END,
+  preferred_qualifications=CASE WHEN {_PUBLIC_THIN} THEN jobs.preferred_qualifications
+                                WHEN nullif(EXCLUDED.preferred_qualifications, '') IS NOT NULL AND jobs.preferred_qualifications IS DISTINCT FROM EXCLUDED.preferred_qualifications THEN EXCLUDED.preferred_qualifications
+                                ELSE jobs.preferred_qualifications END,
+  key_responsibilities=CASE WHEN {_PUBLIC_THIN} THEN jobs.key_responsibilities
+                            WHEN nullif(EXCLUDED.key_responsibilities, '') IS NOT NULL AND jobs.key_responsibilities IS DISTINCT FROM EXCLUDED.key_responsibilities THEN EXCLUDED.key_responsibilities
+                            ELSE jobs.key_responsibilities END,
+  h1b_status=CASE WHEN {_PUBLIC_NON_UNKNOWN_H1B} THEN EXCLUDED.h1b_status ELSE coalesce(jobs.h1b_status, EXCLUDED.h1b_status) END,
+  visa_sponsorship_status=CASE WHEN {_PUBLIC_NON_UNKNOWN_VISA} THEN EXCLUDED.visa_sponsorship_status ELSE coalesce(jobs.visa_sponsorship_status, EXCLUDED.visa_sponsorship_status) END,
   job_url=EXCLUDED.job_url,
   apply_url=EXCLUDED.apply_url,
   status='active',
@@ -105,6 +123,9 @@ ON CONFLICT (catalog_key) DO UPDATE SET
   skills_preferred=EXCLUDED.skills_preferred,
   experience_min=EXCLUDED.experience_min,
   experience_max=EXCLUDED.experience_max,
+  basic_qualifications=COALESCE(NULLIF(EXCLUDED.basic_qualifications, ''), job_details.basic_qualifications),
+  preferred_qualifications=COALESCE(NULLIF(EXCLUDED.preferred_qualifications, ''), job_details.preferred_qualifications),
+  key_responsibilities=COALESCE(NULLIF(EXCLUDED.key_responsibilities, ''), job_details.key_responsibilities),
   raw_salary=EXCLUDED.raw_salary,
   content_hash=EXCLUDED.content_hash, updated_at=now()
 """
@@ -152,6 +173,52 @@ def stable_hash(payload: Any) -> str:
                              separators=(",", ":")).encode()).hexdigest()
 
 
+def _build_extraction(row: dict[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    raw_json = row.get("extraction_json")
+    if isinstance(raw_json, str) and raw_json.strip().startswith("{"):
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                merged.update(parsed)
+        except json.JSONDecodeError:
+            pass
+    fields = {
+        "version": text(row.get("extraction_version")) or merged.get("version") or None,
+        "department": text(row.get("department")) or None,
+        "office": text(row.get("office")) or None,
+        "education": text(row.get("education")) or None,
+        "industry": text(row.get("industry")) or None,
+        "industry_source": text(row.get("industry_source")) or None,
+        "industry_evidence": text(row.get("industry_evidence")) or None,
+        "reports_to": text(row.get("reports_to")) or None,
+        "reports_to_evidence": text(row.get("reports_to_evidence")) or None,
+        "h1b_status": (text(row.get("h1b_status")) if text(row.get("h1b_status")) not in ("", "unknown") else None),
+        "visa_sponsorship_status": (text(row.get("visa_sponsorship_status")) if text(row.get("visa_sponsorship_status")) not in ("", "unknown") else None),
+        "security_clearance": text(row.get("security_clearance")) or None,
+        "clearance_evidence": text(row.get("clearance_evidence")) or None,
+        "sponsorship_evidence": text(row.get("sponsorship_evidence")) or None,
+        "certifications": string_list(row.get("certifications")) or None,
+        "travel": text(row.get("travel")) or None,
+        "languages": string_list(row.get("languages")) or None,
+        "work_schedule": text(row.get("work_schedule")) or None,
+        "harvest_enriched": bool(row.get("is_enriched")),
+    }
+    if row.get("citizenship_required") is not None:
+        fields["citizenship_required"] = bool(row.get("citizenship_required"))
+    if row.get("relocation_assistance") is not None:
+        fields["relocation_assistance"] = bool(row.get("relocation_assistance"))
+    for k, v in fields.items():
+        if v is not None:
+            merged[k] = v
+    return {k: v for k, v in merged.items() if v is not None and v != "" and v != []}
+
+
+def _status_or_none(value: Any) -> str | None:
+    s = text(value).lower()
+    return None if s in ("", "unknown", "not_stated", "unspecified") else s
+
+
 def transform(row: dict[str, Any], source: str) -> tuple[dict[str, Any], dict[str, Any]]:
     platform = text(row.get("platform")).lower() or "direct"
     raw_id = text(row.get("job_id"))
@@ -163,14 +230,7 @@ def transform(row: dict[str, Any], source: str) -> tuple[dict[str, Any], dict[st
     description = text(row.get("content"))
     required = string_list(row.get("skills_required") or row.get("skills"))
     preferred = string_list(row.get("skills_preferred"))
-    extraction = {
-        "department": text(row.get("department")) or None,
-        "office": text(row.get("office")) or None,
-        "education": text(row.get("education")) or None,
-        "reports_to": text(row.get("reports_to")) or None,
-        "harvest_enriched": bool(row.get("is_enriched")),
-    }
-    extraction = {key: value for key, value in extraction.items() if value is not None}
+    extraction = _build_extraction(row)
     payload_hash = stable_hash({
         "title": title, "company": company, "location": location,
         "description": description, "apply_url": row.get("apply_url"),
@@ -196,7 +256,7 @@ def transform(row: dict[str, Any], source: str) -> tuple[dict[str, Any], dict[st
         "salary_max": number(row.get("salary_max")),
         "salary_currency": text(row.get("salary_currency")) or None,
         "salary_period": text(row.get("salary_period")) or None,
-        "industry": None,
+        "industry": text(row.get("industry")) or None,
         "h1b_status": text(row.get("h1b_status")) or "unknown",
         "visa_sponsorship_status": text(row.get("visa_sponsorship_status")) or "unknown",
         "poster_name": None, "poster_title": None,
@@ -214,8 +274,9 @@ def transform(row: dict[str, Any], source: str) -> tuple[dict[str, Any], dict[st
         "skills_preferred": preferred,
         "experience_min": number(row.get("experience_min")),
         "experience_max": number(row.get("experience_max")),
-        "basic_qualifications": None, "preferred_qualifications": None,
-        "key_responsibilities": None,
+        "basic_qualifications": text(row.get("basic_qualifications")) or None,
+        "preferred_qualifications": text(row.get("preferred_qualifications")) or None,
+        "key_responsibilities": text(row.get("key_responsibilities")) or None,
         "raw_salary": {"text": text(row.get("salary"))} if row.get("salary") else None,
         "content_hash": payload_hash,
     }
@@ -234,16 +295,7 @@ def transform_public_job(row: dict[str, Any], source: str) -> dict[str, Any]:
     )
     required = string_list(row.get("skills_required") or row.get("skills"))
     preferred = string_list(row.get("skills_preferred"))
-    extraction = {
-        "department": text(row.get("department")) or None,
-        "office": text(row.get("office")) or None,
-        "education": text(row.get("education")) or None,
-        "reports_to": text(row.get("reports_to")) or None,
-        "h1b_status": text(row.get("h1b_status")) or None,
-        "visa_sponsorship_status": text(row.get("visa_sponsorship_status")) or None,
-        "harvest_enriched": bool(row.get("is_enriched")),
-    }
-    extraction = {k: v for k, v in extraction.items() if v is not None}
+    extraction = _build_extraction(row)
     return {
         "id": key,
         "job_title": text(row.get("title")) or "Untitled role",
@@ -268,9 +320,11 @@ def transform_public_job(row: dict[str, Any], source: str) -> dict[str, Any]:
         "salary_period": text(row.get("salary_period")) or None,
         "posted_at": timestamp(row.get("posted_at")),
         "source_board": platform,
-        "basic_qualifications": None,
-        "preferred_qualifications": None,
-        "key_responsibilities": None,
+        "basic_qualifications": text(row.get("basic_qualifications")) or None,
+        "preferred_qualifications": text(row.get("preferred_qualifications")) or None,
+        "key_responsibilities": text(row.get("key_responsibilities")) or None,
+        "h1b_status": _status_or_none(row.get("h1b_status")),
+        "visa_sponsorship_status": _status_or_none(row.get("visa_sponsorship_status")),
         "extraction": extraction or None,
         "job_url": text(row.get("apply_url")) or None,
         "apply_url": text(row.get("apply_url")) or None,
