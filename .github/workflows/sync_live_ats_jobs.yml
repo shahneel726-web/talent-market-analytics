@@ -160,9 +160,9 @@ on:
         type: boolean
         default: false
 
-  # Automated sync twice daily at 06:00 & 18:00 UTC (11:30 AM & 11:30 PM IST)
-  schedule:
-    - cron: '0 6,18 * * *'
+  # Scheduled sync disabled: run manually from the Actions tab when needed.
+  # schedule:
+  #   - cron: '0 6,18 * * *' # 06:00 & 18:00 UTC (11:30 AM & 11:30 PM IST)
 
 permissions:
   contents: write
