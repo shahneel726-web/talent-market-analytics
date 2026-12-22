@@ -1,4 +1,4 @@
-name: Backfill Neon Extraction (jd-v9)
+name: Backfill Neon Extraction (jd-v10)
 
 on:
   workflow_dispatch:
@@ -9,10 +9,10 @@ on:
         type: string
         default: 'DB4,DB5'
       apply:
-        description: 'Apply updates to Neon (uncheck for dry-run)'
+        description: 'Write updates to Neon (leave unchecked for a dry-run report)'
         required: true
         type: boolean
-        default: true
+        default: false
       only_stale:
         description: 'Skip rows already at current extraction version'
         required: true

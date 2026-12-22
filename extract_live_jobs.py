@@ -2814,7 +2814,7 @@ async def fetch_jd_content_on_demand(
 
 
 def enrich_job_record(raw: Dict[str, Any], enable_enrichment: bool = True) -> Dict[str, Any]:
-    """Delegates to unified enrich_jobs.enrich_record() (jd-v9, zero fabrication)."""
+    """Delegates to unified enrich_jobs.enrich_record() (jd-v10, zero fabrication)."""
     out = dict(raw)
     out.setdefault("job_id", "")
     out.setdefault("platform", "")

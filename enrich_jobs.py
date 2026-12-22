@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Unified Job Description Enrichment Engine (jd-v9, Zero-Fabrication).
+Unified Job Description Enrichment Engine (jd-v10, Zero-Fabrication).
 
 Used by:
   - extract_live_jobs.py (inline enrichment during scraping)
@@ -17,6 +17,7 @@ import argparse
 from collections import defaultdict
 import csv
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -28,10 +29,12 @@ if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
 from scrapers.job_extraction.engine import VERSION as EXTRACTION_VERSION, extract_job, format_salary
-from scrapers.job_extraction.jd_enricher import parse_salary, detect_work_mode
+from scrapers.job_extraction.jd_enricher import detect_work_mode
 from scrapers.job_extraction.company_industry import lookup_company_industry
 from matching.jd_facts import extract_jd_facts
 
+
+log = logging.getLogger(__name__)
 
 ENRICHED_COLUMNS: list[tuple[str, str]] = [
     ("salary", "TEXT"),
@@ -156,7 +159,7 @@ def enrich_record(
     sidebar_comp = raw.get("compensation")
     compact_ext: dict[str, Any] = {"version": EXTRACTION_VERSION}
 
-    # 1. Main JD extraction engine (jd-v9)
+    # 1. Main JD extraction engine (jd-v10)
     if desc or sidebar_comp or sidebar_work_mode or sidebar_job_type or raw.get("salary"):
         try:
             eng = extract_job({
@@ -235,23 +238,10 @@ def enrich_record(
                 if ext.get("model"):
                     compact_ext["model"] = ext["model"]
         except Exception:
-            pass
+            log.warning("extraction engine failed for %s", raw.get("job_id") or raw.get("id"), exc_info=True)
 
-    # 2. Fallback salary parser ONLY when description is present and engine returned nothing
-    # (Skip ambiguous results rather than overriding engine.py's ambiguity guard.)
-    if desc and not out.get("salary_min") and not out.get("salary") and compact_ext.get("salary_status") != "ambiguous":
-        try:
-            sal = parse_salary(desc)
-            if sal.get("salary_min") or sal.get("salary_max"):
-                out["salary_min"] = sal.get("salary_min")
-                out["salary_max"] = sal.get("salary_max")
-                out["salary_currency"] = sal.get("salary_currency") or "USD"
-                out["salary_period"] = _normalize_period(sal.get("salary_period") or "year")
-                out["salary"] = format_salary(
-                    out["salary_min"], out["salary_max"], out["salary_currency"], out["salary_period"]
-                )
-        except Exception:
-            pass
+    # 2. No second salary parser: when the engine finds no pay, there is none. The legacy
+    # parse_salary() read headcounts, founding years, "ISO 9001" and "401k" as salaries.
 
     # 3. Work mode fallback + canonical normalization
     if _is_empty_field(out.get("work_mode")):
@@ -260,7 +250,7 @@ def enrich_record(
             if wm:
                 out["work_mode"] = _normalize_work_mode(wm)
         except Exception:
-            pass
+            log.warning("work mode fallback failed for %s", raw.get("job_id") or raw.get("id"), exc_info=True)
     out["work_mode"] = _normalize_work_mode(out.get("work_mode"))
     out["salary_period"] = _normalize_period(out.get("salary_period"))
 
@@ -283,7 +273,7 @@ def enrich_record(
                     out["industry_source"] = facts.industry_source or "jd"
                     out["industry_evidence"] = facts.industry_evidence or ""
         except Exception:
-            pass
+            log.warning("JD facts failed for %s", raw.get("job_id") or raw.get("id"), exc_info=True)
 
     # 5. Company-level Industry Consensus fallback (never guesses from skills/customers)
     if _is_empty_field(out.get("industry")) and company_industry_index:
@@ -355,7 +345,7 @@ def print_board_quality_report(rows: List[Dict[str, Any]]) -> None:
     by_board: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         by_board[str(r.get("platform") or r.get("source_board") or "unknown").lower()].append(r)
-    print("\n=== Per-Board Extraction Quality Audit (jd-v9, Zero-Fabrication) ===")
+    print("\n=== Per-Board Extraction Quality Audit (jd-v10, Zero-Fabrication) ===")
     print(f"{'board':16s} {'n':>6s} {'sal%':>5s} {'exp%':>5s} {'edu%':>5s} {'wm%':>5s} {'jt%':>5s} {'sk%':>5s} {'h1b%':>5s} {'ind%':>5s} {'rep%':>5s} {'bq%':>5s} {'clr%':>5s}")
     for board, items in sorted(by_board.items(), key=lambda kv: -len(kv[1])):
         n = len(items)
@@ -502,7 +492,7 @@ def enrich_sqlite_db(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Unified JD Enrichment Engine (jd-v9)")
+    parser = argparse.ArgumentParser(description="Unified JD Enrichment Engine (jd-v10)")
     parser.add_argument("--csv", help="Input CSV file to enrich")
     parser.add_argument("--output", help="Output enriched CSV path")
     parser.add_argument("--db", help="SQLite database to enrich in-place")

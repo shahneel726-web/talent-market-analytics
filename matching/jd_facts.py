@@ -202,10 +202,29 @@ RE_CONDITIONAL = re.compile(CONDITIONAL, re.I)
 RE_H1_YES = re.compile(H1_YES, re.I)
 RE_H1_NO = re.compile(H1_NO, re.I)
 RE_CITIZENSHIP_EXPLICIT = re.compile(CITIZENSHIP_EXPLICIT_PATTERN, re.I)
+# "US Citizenship Required for this Position: No" / "citizenship is not required".
+RE_CITIZENSHIP_NOT_REQUIRED = re.compile(
+    r'(?:(?:u\.?s\.?|united\s+states)\s+)?citizenship\s+(?:is\s+)?(?:required|needed)[^.:\n]{0,40}:\s*(?:no|n/?a|none|not\s+required)\b|'
+    r'(?:(?:u\.?s\.?|united\s+states)\s+)?citizenship\s+(?:is\s+)?not\s+(?:required|needed)|'
+    r'no\s+(?:(?:u\.?s\.?|united\s+states)\s+)?citizenship\s+(?:is\s+)?(?:required|needed)',
+    re.I,
+)
+# A company-wide policy ("required for all positions with a government clearance") says nothing about this role.
+RE_CITIZENSHIP_SCOPED = re.compile(
+    r'(?:(?:u\.?s\.?|united\s+states)\s+)?citizenship\s+(?:is\s+)?required\s+for\s+(?:all\s+|any\s+|certain\s+|some\s+)?'
+    r'(?:positions|roles|jobs|employees)\s+(?:with|that|requiring|which|in|where)\b[^.!?\n]*',
+    re.I,
+)
+# "a U.S. citizen or hold a Green Card", "citizen, lawful permanent resident, or protected individual":
+# permanent residents qualify, so citizenship itself is not required (sponsorship still is not offered).
+RE_CITIZENSHIP_ALTERNATIVE = re.compile(
+    r'citizen\w*\s*(?:,|/|\bor\b)[^.!?\n]{0,45}?(?:green\s*card|(?:lawful\s+)?permanent\s+residen\w*|u\.?s\.?\s+persons?|protected\s+individual|national)',
+    re.I,
+)
 RE_SPONSOR_GATE = re.compile(r'(?:visa|sponsor|h[ ‐‑–—-]?1[ ‐‑–—-]?b|immigration|citizen|work authoriz|clearance|opt|cpt|green card|permanent residen)', re.I)
 RE_CLEARANCE_NONE = re.compile(r'clearance(?:\s+type|\s+required|\s+requirement)?\s*[:\-]?\s*(?:none|not required|n/a|not applicable|no clearance)', re.I)
 RE_CLEARANCE_LEVELS = [
-    ('TS/SCI', re.compile(r'\bTS\s*/\s*SCI\b|\btop[- ]secret\s*/\s*sci\b', re.I)),
+    ('TS/SCI', re.compile(r'\bTS\s*/\s*SCI\b|\btop[- ]secret\s*/\s*sci\b|\btop[- ]secret\b[^.;\n]{0,30}?\bSCI\b', re.I)),
     ('Top Secret', re.compile(r'\btop[- ]secret\b|\bsecurity clearance\s*:\s*ts\b', re.I)),
     ('DOE Q', re.compile(r'\bDOE\s+Q\s+clearance\b|\bQ\s+clearance\b', re.I)),
     ('DOE L', re.compile(r'\bDOE\s+L\s+clearance\b|\bL\s+clearance\b', re.I)),
@@ -263,8 +282,16 @@ def sponsorship(text: str) -> dict:
         if re.search(r'\bcpt\b', sentence, re.I) and not re.search(r'\b(opt|visa|sponsor|work auth|stem|f[- ]?1|student)\b', sentence, re.I):
             continue
 
+        # Clauses that state citizenship is not needed, or a blanket policy for other roles, are not refusals.
+        sentence = RE_CITIZENSHIP_SCOPED.sub(' ', RE_CITIZENSHIP_NOT_REQUIRED.sub(' citizenship_waived ', sentence))
+        if 'citizenship_waived' in sentence and citizenship_req is None:
+            citizenship_req = False
         if RE_CITIZENSHIP_EXPLICIT.search(sentence):
-            citizenship_req = True
+            if RE_CITIZENSHIP_ALTERNATIVE.search(sentence):
+                if citizenship_req is None:
+                    citizenship_req = False
+            else:
+                citizenship_req = True
 
         no = bool(RE_NO.search(sentence))
         yes = bool(RE_YES.search(sentence))
@@ -388,6 +415,20 @@ _NON_IND_CONTEXT = re.compile(
     r'seeking\s+a\s+|looking\s+for\s+a\s+)\b',
     re.I,
 )
+_ROLE_SUBJECT = re.compile(
+    r'\b(?:role|team|position|job|opportunity|department|function|contributor|candidate|individual|person|you)\s*$', re.I)
+_LIST_AFTER = re.compile(r'^\s*[\w&-]+(?:\s+[\w&-]+)?\s*(?:,|\band\b)', re.I)
+
+
+def _industry_match_ok(sentence: str, match: re.Match) -> bool:
+    found = match.group(0)
+    if re.match(r'is\b', found, re.I) and _ROLE_SUBJECT.search(sentence[:match.start()]):
+        return False  # "This individual contributor role is the owner of ... hardware platforms"
+    if found.endswith(',') and _LIST_AFTER.match(sentence[match.end():]):
+        return False  # "Industry leader in technology, diversity, equity"
+    return True
+
+
 _INDUSTRY_LABEL_RE = re.compile(r'(?:^|\n|\s)(?:industry|sector)\s*:\s*([^\n.;|]{2,60})', re.I)
 
 
@@ -437,7 +478,7 @@ def industry(text: str, structured: str | None = None) -> tuple[str | None, str 
                 continue
         for label, pat in _COMPILED_INDUSTRY.items():
             m = pat.search(sentence)
-            if m and label not in hits:
+            if m and label not in hits and _industry_match_ok(sentence, m):
                 hits[label] = m.group(0).strip()[:200]
         if len(hits) > 1:
             return None, None
@@ -547,7 +588,10 @@ _CLAUSE_BREAK = re.compile(
     r'based\s+(?:in|out\s+of)\b|'
     r'at\s+the\s+performance\s+center\b|'
     r'this\s+(?:role|position)\b|'
-    r'who\b|while\b|where\b|'
+    r'who\b|while\b|where\b|is\b|are\b|'
+    r'or\s+(?:another|other|any|their|a\s+designee|designee)\b|'
+    r'(?:and\s+)?in\s+accordance\b|'
+    r'on\s+the\s+(?:role|team)\b|'
     r'with\s+(?:responsibility|direct|dotted)\b|'
     r'for\s+(?:daily|the\s+successful|all|managing|leading|overseeing|driving|executing|delivering)\b'
     r')',
@@ -584,7 +628,11 @@ def reporting_line(text: str) -> tuple[str | None, str | None]:
         title = _CLAUSE_BREAK.split(title, maxsplit=1)[0]
         # Strip leading possessive company prefix ("Peregrine’s Associate General Counsel") or articles ("our", "a").
         title = re.sub(r"^[A-Z][A-Za-z0-9&.\-\s]{1,35}['’]s\s+", '', title)
+        title = re.split(r'\s*\((?=[^)]*$|[^)]*(?:https?:|www\.))', title, maxsplit=1)[0]  # "(Jack https://www"
+        title = title.replace('*', ' ').strip()
         title = re.sub(r'^(?:our|a|an|this)\s+', '', title, flags=re.I)
+        # "accomplished Aftersales Manager", "licensed Physical Therapist": keep the title itself.
+        title = re.sub(r'^(?:[a-z][a-z-]+\s+){1,2}(?=[A-Z])', '', title)
         title = unmask_abbreviations(title).strip(' ,:–—-')
         if not title or len(title) > 100 or len(title) < 2:
             continue

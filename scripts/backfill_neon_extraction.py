@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safe, batched, dry-run-first Neon extraction backfill (jd-v9).
+"""Safe, batched, dry-run-first Neon extraction backfill (jd-v10).
 
 Capabilities:
   1. Rich-description shards (DB2-DB5): re-extract h1b_status, visa_sponsorship_status,
@@ -12,7 +12,10 @@ Capabilities:
      - Promote existing extraction->>'h1b_status' / 'visa_sponsorship_status' to top-level columns.
      - Propagate unambiguous company-consensus industry into extraction->>'industry'.
      - Clear exact-match fabricated education fallback strings from legacy enrich_jobs.py.
-  4. Hard storage guard: halts if any shard exceeds --max-bytes (default 820 MB).
+  4. Legacy junk cleanup on rich shards: salaries the old parse_salary() read from headcounts,
+     founding years, "ISO 9001" or "401k", stray salary text such as "2", and experience years
+     taken from "must be 18 years of age" are cleared when the current engine finds none.
+  5. Hard storage guard: halts if any shard exceeds --max-bytes (default 820 MB).
 
 Never prints credentials or full DB URLs.
 """
@@ -32,8 +35,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from enrich_jobs import enrich_record
+from scrapers.job_extraction.jd_enricher import parse_salary
 from scrapers.job_extraction.company_industry import build_company_industry_index, lookup_company_industry
 from scrapers.job_extraction.engine import VERSION as EXTRACTION_VERSION
+
+_DERIVED_KEYS = (
+    "industry", "industry_source", "industry_evidence", "reports_to", "reports_to_evidence",
+    "h1b_status", "visa_sponsorship_status", "security_clearance", "clearance_evidence", "sponsorship_evidence",
+    "citizenship_required", "relocation_assistance", "education", "travel", "work_schedule",
+    "certifications", "languages",
+)
 
 FABRICATED_EDU_STRINGS = (
     "Bachelor's Degree or equivalent experience",
@@ -158,18 +169,61 @@ def backfill_metadata_shard(conn, name: str, company_idx: dict, *, apply: bool, 
     return report
 
 
+def _same(a, b) -> bool:
+    return a is not None and b is not None and abs(float(a) - float(b)) < 0.5
+
+
+def _legacy_salary(desc: str, smin, smax) -> bool:
+    """The stored pay is the old parse_salary() reading of this description (not a board field)."""
+    if smin is None and smax is None:
+        return False
+    try:
+        old = parse_salary(desc or "")
+    except Exception:
+        return False
+    return (smin is None or _same(old.get("salary_min"), smin)) and (smax is None or _same(old.get("salary_max"), smax)) \
+        and (old.get("salary_min") is not None or old.get("salary_max") is not None)
+
+
+_PAY_STATED = re.compile(
+    r"\b(?:salary|compensation|pay|wages?|hourly rate|OTE|earnings)\b[^.]{0,60}?(?:[$£€]\s?\d|\d{2,3}[,.]\d{3}|\d+(?:\.\d+)?\s?k\b)",
+    re.I,
+)
+
+
+def _junk_salary_text(sal, smin, smax) -> bool:
+    """Salary text with no amount in it ("2") and no numbers behind it."""
+    text = str(sal or "").strip()
+    return bool(text) and smin is None and smax is None and not re.search(r"[$£€₹¥]|\d{3}|\b\d+\s*k\b", text, re.I)
+
+
+def _implausible_salary(smin, smax) -> bool:
+    """No pay is 2 a period or 7e18 a year: corrupt values, whatever produced them."""
+    values = [float(v) for v in (smin, smax) if v is not None]
+    return bool(values) and (max(values) < 7 or max(values) > 5_000_000)
+
+
 def _enrich_worker(item: tuple) -> tuple:
     (jid, board, title, comp, loc, desc, wm, jt, sal, smin, smax, scur, sper,
      exp, emin, emax, bq, pq, kr, sk_req, sk_pref, h1b, visa, ext) = item
     ext_dict = dict(ext) if isinstance(ext, dict) else {}
+    # Extract from the description alone first: the stored salary may be a legacy guess, and the
+    # engine treats a passed-in salary string as board data.
     raw = {
         "job_id": jid, "source_board": board or "", "job_title": title or "",
         "company": comp or "", "location": loc or "", "description": desc or "",
-        "work_mode": wm or "", "employment_type": jt or "", "salary": sal or "",
-        "salary_min": smin, "salary_max": smax, "salary_currency": scur or "", "salary_period": sper or "",
+        "work_mode": wm or "", "employment_type": jt or "",
         "industry": ext_dict.get("industry") if ext_dict.get("industry_source") == "board" else None,
     }
     enr = enrich_record(raw)
+    found_salary = enr.get("salary_min") is not None or enr.get("salary_max") is not None
+    found_exp = enr.get("experience_min") is not None
+    # When the description states pay next to a number the engine could not read, keep what is stored.
+    enr["_clear_salary"] = not found_salary and (
+        _implausible_salary(smin, smax) or _junk_salary_text(sal, smin, smax)
+        or (_legacy_salary(desc, smin, smax) and not _PAY_STATED.search(desc or "")))
+    # Experience years with no stored text behind them came from the old parser ("18 years of age").
+    enr["_clear_experience"] = not found_exp and emin is not None and not str(exp or "").strip()
     return (item, enr)
 
 
@@ -205,23 +259,32 @@ def backfill_rich_shard(conn, name: str, company_obs: list[dict], company_idx: d
             uw.executemany(
                 """
                 UPDATE public.jobs SET
-                  h1b_status = CASE WHEN %s::text IS NOT NULL THEN %s::text ELSE h1b_status END,
-                  visa_sponsorship_status = CASE WHEN %s::text IS NOT NULL THEN %s::text ELSE visa_sponsorship_status END,
-                  work_mode = CASE WHEN coalesce(trim(work_mode),'') = '' AND %s::text IS NOT NULL THEN %s::text ELSE work_mode END,
-                  job_type = CASE WHEN coalesce(trim(job_type),'') = '' AND %s::text IS NOT NULL THEN %s::text ELSE job_type END,
-                  salary = CASE WHEN coalesce(trim(salary),'') = '' AND %s::text IS NOT NULL THEN %s::text ELSE salary END,
-                  salary_min = CASE WHEN salary_min IS NULL AND %s::real IS NOT NULL THEN %s::real ELSE salary_min END,
-                  salary_max = CASE WHEN salary_max IS NULL AND %s::real IS NOT NULL THEN %s::real ELSE salary_max END,
-                  salary_currency = CASE WHEN coalesce(trim(salary_currency),'') = '' AND %s::text IS NOT NULL THEN %s::text ELSE salary_currency END,
-                  salary_period = CASE WHEN coalesce(trim(salary_period),'') = '' AND %s::text IS NOT NULL THEN %s::text ELSE salary_period END,
-                  experience = CASE WHEN coalesce(trim(experience),'') = '' AND %s::text IS NOT NULL THEN %s::text ELSE experience END,
-                  experience_min = CASE WHEN experience_min IS NULL AND %s::real IS NOT NULL THEN %s::real ELSE experience_min END,
-                  experience_max = CASE WHEN experience_max IS NULL AND %s::real IS NOT NULL THEN %s::real ELSE experience_max END,
-                  basic_qualifications = CASE WHEN coalesce(trim(basic_qualifications),'') = '' AND %s::text IS NOT NULL THEN %s::text ELSE basic_qualifications END,
-                  preferred_qualifications = CASE WHEN coalesce(trim(preferred_qualifications),'') = '' AND %s::text IS NOT NULL THEN %s::text ELSE preferred_qualifications END,
-                  key_responsibilities = CASE WHEN coalesce(trim(key_responsibilities),'') = '' AND %s::text IS NOT NULL THEN %s::text ELSE key_responsibilities END,
-                  extraction = CASE WHEN extraction IS DISTINCT FROM %s::jsonb THEN %s::jsonb ELSE extraction END
-                WHERE id = %s::text
+                  h1b_status = %(h1b)s::text,
+                  visa_sponsorship_status = %(visa)s::text,
+                  work_mode = CASE WHEN coalesce(trim(work_mode),'') = '' AND %(wm)s::text IS NOT NULL THEN %(wm)s::text ELSE work_mode END,
+                  job_type = CASE WHEN coalesce(trim(job_type),'') = '' AND %(jt)s::text IS NOT NULL THEN %(jt)s::text ELSE job_type END,
+                  salary = CASE WHEN %(clear_sal)s THEN NULL
+                                WHEN coalesce(trim(salary),'') = '' AND %(sal)s::text IS NOT NULL THEN %(sal)s::text ELSE salary END,
+                  salary_min = CASE WHEN %(clear_sal)s THEN NULL
+                                    WHEN salary_min IS NULL AND %(smin)s::real IS NOT NULL THEN %(smin)s::real ELSE salary_min END,
+                  salary_max = CASE WHEN %(clear_sal)s THEN NULL
+                                    WHEN salary_max IS NULL AND %(smax)s::real IS NOT NULL THEN %(smax)s::real ELSE salary_max END,
+                  salary_currency = CASE WHEN %(clear_sal)s THEN NULL
+                                         WHEN coalesce(trim(salary_currency),'') = '' AND %(scur)s::text IS NOT NULL THEN %(scur)s::text ELSE salary_currency END,
+                  salary_period = CASE WHEN %(clear_sal)s THEN NULL
+                                       WHEN coalesce(trim(salary_period),'') = '' AND %(sper)s::text IS NOT NULL THEN %(sper)s::text ELSE salary_period END,
+                  experience = CASE WHEN %(clear_exp)s THEN NULL
+                                    WHEN coalesce(trim(experience),'') = '' AND %(exp)s::text IS NOT NULL THEN %(exp)s::text ELSE experience END,
+                  experience_min = CASE WHEN %(clear_exp)s THEN NULL
+                                        WHEN experience_min IS NULL AND %(emin)s::real IS NOT NULL THEN %(emin)s::real ELSE experience_min END,
+                  experience_max = CASE WHEN %(clear_exp)s THEN NULL
+                                        WHEN experience_max IS NULL AND %(emax)s::real IS NOT NULL THEN %(emax)s::real ELSE experience_max END,
+                  basic_qualifications = CASE WHEN coalesce(trim(basic_qualifications),'') = '' AND %(bq)s::text IS NOT NULL THEN %(bq)s::text ELSE basic_qualifications END,
+                  preferred_qualifications = CASE WHEN coalesce(trim(preferred_qualifications),'') = '' AND %(pq)s::text IS NOT NULL THEN %(pq)s::text ELSE preferred_qualifications END,
+                  key_responsibilities = CASE WHEN coalesce(trim(key_responsibilities),'') = '' AND %(kr)s::text IS NOT NULL THEN %(kr)s::text ELSE key_responsibilities END,
+                  extraction = %(ext)s::jsonb,
+                  updated_at = now()
+                WHERE id = %(id)s::text
                 """,
                 updates,
             )
@@ -274,8 +337,16 @@ def backfill_rich_shard(conn, name: str, company_obs: list[dict], company_idx: d
                 })
 
             new_ext = dict(ext_dict)
+            # Facts re-derived from the description replace earlier runs' values, including ones the
+            # current rules no longer find (a board-supplied industry is kept unless re-derived).
+            keep_board_industry = ext_dict.get("industry_source") == "board"
+            for stale in _DERIVED_KEYS:
+                if keep_board_industry and stale in ("industry", "industry_source", "industry_evidence"):
+                    continue
+                new_ext.pop(stale, None)
             new_ext["version"] = EXTRACTION_VERSION
             for ek in ("industry", "industry_source", "industry_evidence", "reports_to", "reports_to_evidence",
+                       "h1b_status", "visa_sponsorship_status",
                        "security_clearance", "clearance_evidence", "sponsorship_evidence",
                        "education", "travel", "work_schedule"):
                 ev = enr.get(ek)
@@ -303,31 +374,22 @@ def backfill_rich_shard(conn, name: str, company_obs: list[dict], company_idx: d
             if not (wm or "").strip() and enr.get("work_mode"): changed["work_mode_added"] += 1
             if smin is None and enr.get("salary_min") is not None: changed["salary_added"] += 1
             if emin is None and enr.get("experience_min") is not None: changed["exp_added"] += 1
+            if enr.get("_clear_salary"): changed["legacy_salary_cleared"] += 1
+            if enr.get("_clear_experience"): changed["legacy_experience_cleared"] += 1
 
             if apply:
-                new_wm = enr.get("work_mode") or None
-                new_jt = enr.get("employment_type") or None
-                new_sal = enr.get("salary") or None
-                new_smin = enr.get("salary_min")
-                new_smax = enr.get("salary_max")
-                new_scur = enr.get("salary_currency") or None
-                new_sper = enr.get("salary_period") or None
-                new_exp = enr.get("experience") or None
-                new_emin = enr.get("experience_min")
-                new_emax = enr.get("experience_max")
-                new_bq = enr.get("basic_qualifications") or None
-                new_pq = enr.get("preferred_qualifications") or None
-                new_kr = enr.get("key_responsibilities") or None
-                j_ext = Jsonb(new_ext)
-                updates.append((
-                    new_h1b, new_h1b, new_visa, new_visa,
-                    new_wm, new_wm, new_jt, new_jt,
-                    new_sal, new_sal, new_smin, new_smin, new_smax, new_smax,
-                    new_scur, new_scur, new_sper, new_sper,
-                    new_exp, new_exp, new_emin, new_emin, new_emax, new_emax,
-                    new_bq, new_bq, new_pq, new_pq, new_kr, new_kr,
-                    j_ext, j_ext, jid,
-                ))
+                updates.append({
+                    "id": jid, "h1b": new_h1b, "visa": new_visa,
+                    "wm": enr.get("work_mode") or None, "jt": enr.get("employment_type") or None,
+                    "clear_sal": bool(enr.get("_clear_salary")),
+                    "sal": enr.get("salary") or None, "smin": enr.get("salary_min"), "smax": enr.get("salary_max"),
+                    "scur": enr.get("salary_currency") or None, "sper": enr.get("salary_period") or None,
+                    "clear_exp": bool(enr.get("_clear_experience")),
+                    "exp": enr.get("experience") or None, "emin": enr.get("experience_min"), "emax": enr.get("experience_max"),
+                    "bq": enr.get("basic_qualifications") or None, "pq": enr.get("preferred_qualifications") or None,
+                    "kr": enr.get("key_responsibilities") or None,
+                    "ext": Jsonb(new_ext),
+                })
         if apply and len(updates) >= batch_size:
             flush()
             print(f"  [{name}] {scanned:,} / {rich_cnt:,} processed...", flush=True)

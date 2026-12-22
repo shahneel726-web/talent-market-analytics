@@ -1,4 +1,4 @@
-"""Comprehensive regression & A1 quality tests for jd-v9 extraction stack."""
+"""Comprehensive regression & A1 quality tests for jd-v10 extraction stack."""
 from __future__ import annotations
 
 import hashlib
@@ -146,6 +146,113 @@ class TestJDFactsV9(unittest.TestCase):
                 self.assertIsNone(extract_jd_facts(trap, include_industry=True).industry)
 
 
+class TestRealSampleFixesV10(unittest.TestCase):
+    """Errors found by re-extracting a random sample of 390 production jobs (DB2-DB5)."""
+
+    def test_citizenship_not_required_is_not_a_refusal(self):
+        f = extract_jd_facts("US Citizenship Required for this Position: No")
+        self.assertIs(f.citizenship_required, False)
+        self.assertEqual(f.visa_sponsorship_status, "unknown")
+
+    def test_permanent_residents_qualify(self):
+        for text in ("Must be a United States Citizen or hold a Green Card.",
+                     "Applicant must be a U.S. citizen, lawful permanent resident of the United States, or other protected individual."):
+            with self.subTest(text=text):
+                f = extract_jd_facts(text)
+                self.assertIs(f.citizenship_required, False)
+                self.assertEqual(f.visa_sponsorship_status, "no")
+
+    def test_company_wide_citizenship_policy_says_nothing_about_this_role(self):
+        f = extract_jd_facts("U.S. Citizenship is required for all positions with a government clearance and certain other restricted positions.")
+        self.assertIsNone(f.citizenship_required)
+        self.assertEqual(f.visa_sponsorship_status, "unknown")
+
+    def test_strict_citizenship_still_required(self):
+        f = extract_jd_facts("Candidate must be a U.S. Citizen and possess the ability to obtain and maintain a security clearance.")
+        self.assertIs(f.citizenship_required, True)
+        self.assertEqual(f.visa_sponsorship_status, "no")
+
+    def test_top_secret_with_sci_is_ts_sci(self):
+        for text in ("Eligible to obtain and maintain an active U.S. Top Secret SCI security clearance.",
+                     "Current DoD Top Secret clearance with SCI access."):
+            with self.subTest(text=text):
+                self.assertEqual(extract_jd_facts(text).security_clearance, "TS/SCI")
+
+    def test_role_and_praise_lists_are_not_employer_industry(self):
+        for text in ('This individual contributor role is the on-site owner of the "last mile" of introducing new hardware platforms.',
+                     "Industry leader in technology, diversity, equity and trendsetter."):
+            with self.subTest(text=text):
+                self.assertIsNone(extract_jd_facts(text).industry)
+        self.assertEqual(extract_jd_facts("Kao is a global leader in the FMCG sector.").industry, "Food & Consumer Goods")
+
+    def test_reporting_line_is_trimmed_to_the_title(self):
+        cases = {
+            "Reports To:** Director of Maintenance & Engineering": "Director of Maintenance & Engineering",
+            "You will report to the accomplished Aftersales Manager, who will give on-going support.": "Aftersales Manager",
+            "This role reports to the Sr. Equipment Manager, or another management personnel that the company may designate.": "Sr. Equipment Manager",
+            "You will report to our Head of Sales, EMEA (Jack Hanratty https://www.example.com).": "Head of Sales, EMEA",
+            "The Operations Manager, reporting to the District Operations Manager, is responsible for the team.": "District Operations Manager",
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(extract_jd_facts(text).reports_to, want)
+
+    def test_no_salary_from_headcounts_years_or_benefits(self):
+        cases = [
+            "Find out why 33,000 people across the globe opted for a career with us.",
+            "KBR employs approximately 37,000 people worldwide with customers in more than 85 countries.",
+            "Founded in 1987, we hold ISO 9001 certification and offer a 401k match.",
+            "PHP 20,000 employee referral rewards for introducing brilliant people.",
+            "Health insurance with a $0 deductible and premiums as low as $9.00",
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                rec = enrich_record({"job_id": "x", "source_board": "Greenhouse", "job_title": "Coordinator",
+                                     "location": "Melbourne", "description": text})
+                self.assertIsNone(rec["salary_min"])
+                self.assertIsNone(rec["salary_max"])
+                self.assertEqual(rec["salary"], "")
+
+    def test_stray_stored_salary_text_is_not_echoed(self):
+        out = extract_job({"title": "Intake Specialist", "description": "Work from home.", "salary": "2", "source_board": "Workable"})
+        self.assertEqual(out["salary"], "")
+        out = extract_job({"title": "Engineer", "description": "Great team.", "salary": "$150K - $180K", "source_board": "Ashby"})
+        self.assertEqual(out["salary_min"], 150000)
+
+
+class TestBackfillLegacyCleanup(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import backfill_neon_extraction as bf
+        self.bf = bf
+
+    def _row(self, desc, salary="", smin=None, smax=None, exp="", emin=None):
+        return ("id1", "Greenhouse", "Coordinator", "Kao", "Melbourne", desc, "", "", salary, smin, smax, "", "",
+                exp, emin, None, None, None, None, None, None, None, None, {})
+
+    def test_legacy_parser_salary_is_cleared(self):
+        _, enr = self.bf._enrich_worker(self._row("Find out why 33,000 people across the globe work with us.",
+                                                  "$33,000 per year", 33000.0, 33000.0))
+        self.assertTrue(enr["_clear_salary"])
+
+    def test_board_salary_not_in_description_is_kept(self):
+        _, enr = self.bf._enrich_worker(self._row("Join our growing team in Wilmington, zip code 19803.",
+                                                  "$25,000 - $48,000 per year", 25000.0, 48000.0))
+        self.assertFalse(enr["_clear_salary"])
+
+    def test_corrupt_salary_values_are_cleared(self):
+        for salary, value in (("2", 2.0), ("$7,359,284,343,929,741,312 per year", 7.359284e18)):
+            with self.subTest(salary=salary):
+                _, enr = self.bf._enrich_worker(self._row("Remote role.", salary, value, value))
+                self.assertTrue(enr["_clear_salary"])
+
+    def test_age_limit_experience_is_cleared(self):
+        _, enr = self.bf._enrich_worker(self._row("You have to be at least 16 years old.", emin=16.0))
+        self.assertTrue(enr["_clear_experience"])
+        _, enr = self.bf._enrich_worker(self._row("Great team.", exp="5+ years (board field)", emin=5.0))
+        self.assertFalse(enr["_clear_experience"])
+
+
 class TestEngineAndPipelineV9(unittest.TestCase):
     def test_engine_salary_experience_edu_workmode_jobtype_certs(self):
         jd = """
@@ -161,7 +268,7 @@ class TestEngineAndPipelineV9(unittest.TestCase):
         Relocation assistance is available.
         """
         out = extract_job({"title": "Program Manager", "location": "Spokane, WA", "description": jd})
-        self.assertEqual(out["extraction"]["version"], "jd-v9")
+        self.assertEqual(out["extraction"]["version"], "jd-v10")
         self.assertEqual(out["salary_min"], 696)
         self.assertEqual(out["salary_max"], 1044)
         self.assertEqual(out["salary_period"], "month")
@@ -188,7 +295,7 @@ class TestEngineAndPipelineV9(unittest.TestCase):
         self.assertEqual(rec["study_qualifications"], "")
         self.assertIsNone(rec["experience_min"])
         self.assertEqual(rec["h1b_status"], "unknown")
-        self.assertEqual(rec["extraction_version"], "jd-v9")
+        self.assertEqual(rec["extraction_version"], "jd-v10")
 
     def test_cap_plain_text_preserves_head_and_tail(self):
         text = "ABOUT_US " + ("x" * 10000) + " NO_VISA_SPONSORSHIP"

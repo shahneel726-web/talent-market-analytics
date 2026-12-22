@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 
-VERSION = 'jd-v9'
+VERSION = 'jd-v10'
 
 _BOUNDARY = re.compile(r'[;\n]|[.!?](?=\s|$)')
 
@@ -123,12 +123,20 @@ def salary_candidates(text, field='description', source='jd'):
         context = snippet['text']
         before = text[max(snippet['start'], match.start() - 90):match.start()]
         if not before.strip():
-            # An amount on its own line is labelled by the line above ("Base Pay Range:\n$30,000 — $50,000").
+            # An amount on its own line is labelled by the line above ("Base Pay Range:\n$30,000 — $50,000",
+            # "COMPENSATION RANGE\n\n100,000-120,000/ Year"), skipping blank lines in between.
             line_start = text.rfind('\n', 0, match.start())
             if line_start > 0 and not text[line_start:match.start()].strip():
-                above = text[text.rfind('\n', 0, line_start) + 1:line_start]
-                if 0 < len(above.strip()) <= 90 and above.rstrip().endswith(':'):
-                    before = above + '\n'
+                above = ''
+                for line in reversed(text[:line_start].split('\n')[-4:]):
+                    if line.strip():
+                        above = line
+                        break
+                heading = above.strip().strip('*#: ')
+                if 0 < len(above.strip()) <= 90 and (above.rstrip().endswith(':') or
+                                                     (len(heading) <= 40 and _EMPLOYEE_PAY.search(heading) and
+                                                      not re.search(r'[.!?,]', heading))):
+                    before = above.rstrip().rstrip(':') + ':\n'
         after = text[match.end():min(snippet['end'], match.end() + 55)]
         local_context = before[-90:] + match.group() + after
         explicit_employee_pay = bool(_EMPLOYEE_PAY.search(before[-90:]) or _EMPLOYEE_PAY.search(after))
@@ -234,7 +242,7 @@ def salary_candidates(text, field='description', source='jd'):
 _HOURS_PER = re.compile(r'\b\d+(?:\.\d+)?\s*\+?\s*(?:hours?|hrs?)\b[^.\n$£€]{0,25}?(?:per|a|each|every|/)\s*(?:week|wk|month|day)\b', re.I)
 _PERK_BEFORE = re.compile(
     r'\b((?:referr\w*|sign(?:ing|[- ]on)|relocation|stipend|reimburs\w*|allowance|budget|tuition|worth|funding|'
-    r'donation|matching|differential|per diem|tips?|incentives?|overtime|OT|premium|increase|raise|each sale|'
+    r'donation|matching|differential|per diem|tips?|incentives?|overtime|OT|premiums?|deductibles?|co-?pays?|increase|raise|each sale|'
     r'per (?:sale|referral|client)|gift|credit|discount|fee|costs?|prices?|benefits? package|insurance|'
     r'retention|annual leave|PTO|loan|equipment|home office|learning|development|wellness|gym|commuter|'
     r'shift (?:diff\w*|premium)|night shift|weekend|on[- ]call|car|vehicle|mileage|fuel|phone|vouchers?|wallet|cards?|'
@@ -947,6 +955,12 @@ def select_salary(candidates, location=''):
     return chosen, pool
 
 
+def _stored_salary_text(raw):
+    """A scraper's salary text only when it reads as an amount ("$120k", "USD 50,000"); never a stray "2"."""
+    value = str(raw.get('salary') or '').strip()
+    return value if value and (_MONEY_MARKER.search(value) or re.search(r'\d{3}', value)) else ''
+
+
 def project(raw, result, text, original, source, key):
     """Project evidence-rich results to the existing flat job schema."""
     result = deepcopy(result)
@@ -991,7 +1005,7 @@ def project(raw, result, text, original, source, key):
         pref_q,
     )
     out.update(description=text, description_raw=original, extraction=result,
-               salary=selected['text'] if selected else (raw.get('salary') or ''),
+               salary=selected['text'] if selected else _stored_salary_text(raw),
                salary_min=selected['min'] if (selected and selected.get('min') is not None) else raw.get('salary_min'),
                salary_max=selected['max'] if (selected and selected.get('max') is not None) else raw.get('salary_max'),
                salary_currency=(selected['currency'] or '') if selected else (raw.get('salary_currency') or ''),
