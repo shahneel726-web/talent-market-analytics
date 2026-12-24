@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Unified Job Description Enrichment Engine (jd-v10, Zero-Fabrication).
+Unified Job Description Enrichment Engine (jd-v11, Zero-Fabrication).
 
 Used by:
   - extract_live_jobs.py (inline enrichment during scraping)
@@ -120,11 +120,31 @@ def _normalize_period(val: Any) -> str:
         return "hour"
     if low in ("monthly", "mo", "per month"):
         return "month"
+    if low in ("bi-weekly", "biweekly", "fortnightly"):
+        return "biweekly"
+    if low in ("semi-monthly", "semimonthly"):
+        return "semimonthly"
     if low in ("weekly", "wk", "per week"):
         return "week"
     if low in ("daily", "per day"):
         return "day"
     return low
+
+
+def _normalize_job_type(val: Any) -> str:
+    low = str(val or "").lower().strip().replace("-", "_")
+    low = " ".join(low.split()).replace(" ", "_")
+    if low in ("full_time", "fulltime"):
+        return "full_time"
+    if low in ("part_time", "parttime"):
+        return "part_time"
+    if low in ("contract", "contractor", "freelance"):
+        return "contract"
+    if low in ("temporary", "temp", "seasonal"):
+        return "temporary"
+    if low in ("internship", "intern", "co_op"):
+        return "internship"
+    return str(val or "").strip()
 
 
 def enrich_record(
@@ -159,7 +179,7 @@ def enrich_record(
     sidebar_comp = raw.get("compensation")
     compact_ext: dict[str, Any] = {"version": EXTRACTION_VERSION}
 
-    # 1. Main JD extraction engine (jd-v10)
+    # 1. Main JD extraction engine (jd-v11)
     if desc or sidebar_comp or sidebar_work_mode or sidebar_job_type or raw.get("salary"):
         try:
             eng = extract_job({
@@ -193,8 +213,8 @@ def enrich_record(
                     out["skills_preferred"] = ", ".join(eng.get("skills_preferred") or [])
                 if eng.get("work_mode"):
                     out["work_mode"] = _normalize_work_mode(eng.get("work_mode"))
-                if eng.get("job_type") and _is_empty_field(out.get("employment_type")):
-                    out["employment_type"] = eng.get("job_type") or ""
+                if eng.get("job_type"):
+                    out["employment_type"] = _normalize_job_type(eng.get("job_type"))
                 if eng.get("experience"):
                     out["experience"] = eng.get("experience") or ""
                 if eng.get("experience_min") is not None:
@@ -252,6 +272,7 @@ def enrich_record(
         except Exception:
             log.warning("work mode fallback failed for %s", raw.get("job_id") or raw.get("id"), exc_info=True)
     out["work_mode"] = _normalize_work_mode(out.get("work_mode"))
+    out["employment_type"] = _normalize_job_type(out.get("employment_type"))
     out["salary_period"] = _normalize_period(out.get("salary_period"))
 
     # 4. JD Facts: H-1B, Visa Sponsorship, Citizenship, Security Clearance, Industry, Reports To

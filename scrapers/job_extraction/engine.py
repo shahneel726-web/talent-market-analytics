@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 
-VERSION = 'jd-v10'
+VERSION = 'jd-v11'
 
 _BOUNDARY = re.compile(r'[;\n]|[.!?](?=\s|$)')
 
@@ -25,7 +25,11 @@ def description_text(value):
     text = re.sub(r'<(script|style)\b[^>]*>.*?</\1>', '', text, flags=re.I | re.S)
     text = re.sub(r'<\s*(?:br\s*/?|/p|/div|/li|/h[1-6]|/tr)\s*>', '\n', text, flags=re.I)
     text = re.sub(r'<[^>]+>', ' ', text)
-    text = unescape(text).replace('\xa0', ' ')
+    text = unescape(text)
+    if re.search(r'&(?:amp|mdash|ndash|nbsp|rsquo|lsquo|rdquo|ldquo|lt|gt|quot|#\d+|#x[0-9a-f]+);', text, re.I):
+        text = unescape(text)
+    text = text.replace('\xa0', ' ')
+    text = re.sub(r'([A-Za-z])([\$£€₹¥]\d)', r'\1 \2', text)
     text = re.sub(r'[^\S\n]+', ' ', text)
     text = re.sub(r' *\n *', '\n', text)
     return re.sub(r'\n\s*\n+', '\n\n', text).strip()
@@ -40,8 +44,19 @@ def evidence(text, start, end, field='description', context=False):
         left = (max(0, start - 500) + left_matches[-1].end()) if left_matches else 0
         right_match = _BOUNDARY.search(text, end, min(len(text), end + 500))
         right = right_match.end() if right_match else len(text)
-        start, end = max(left, start - 140), min(right, end + 140)
-    return {'field': field, 'text': text[start:end], 'start': start, 'end': end}
+        s_pos = max(left, start - 140)
+        e_pos = min(right, end + 140)
+        # Snap to word boundaries so evidence snippets never start/end mid-word.
+        if s_pos > left and s_pos > 0 and text[s_pos - 1].isalnum() and text[s_pos].isalnum():
+            ws = text.find(' ', s_pos, start)
+            if ws != -1:
+                s_pos = ws + 1
+        if e_pos < right and e_pos < len(text) and text[e_pos - 1].isalnum() and text[e_pos].isalnum():
+            we = text.rfind(' ', end, e_pos)
+            if we != -1:
+                e_pos = we
+        start, end = s_pos, e_pos
+    return {'field': field, 'text': text[start:end].strip(), 'start': start, 'end': end}
 
 
 def requirement(text, start, end):
@@ -62,8 +77,9 @@ def requirement(text, start, end):
 _CURRENCY = r'(?:USD\s*\$|CAD\s*\$|AUD\s*\$|US\$|CA\$|C\$|AU\$|A\$|NZ\$|SG\$|S\$|HK\$|USD|CAD|AUD|NZD|SGD|HKD|INR|GBP|EUR|CHF|JPY|AED|SAR|SEK|NOK|DKK|PLN|BRL|ZAR|[$£€₹¥])'
 _NUMBER = r'\d+(?:[,.]\d+)*'
 _UNIT = r'(?:crores?|lakhs?|lacs?|LPA|Cr|k|m|l)\b'
+_INLINE_PERIOD = r'(?:/\s*(?:hr|hour|yr|year|mo|month|wk|week|day)\b|\s+per\s+(?:hour|hr|year|yr|month|week|day)\b)'
 _MONEY = re.compile(
-    rf'(?<![\w.])(?:(?P<c1>{_CURRENCY})\s*)?(?P<n1>{_NUMBER})\s*(?P<u1>{_UNIT})?'
+    rf'(?<![\w.])(?:(?P<c1>{_CURRENCY})\s*)?(?P<n1>{_NUMBER})\s*(?P<u1>{_UNIT})?(?:\s*{_INLINE_PERIOD})?'
     rf'(?:\s*(?:[-–—]|\bto\b)\s*(?:(?P<c2>{_CURRENCY})\s*)?(?P<n2>{_NUMBER})\s*(?P<u2>{_UNIT})?)?'
     rf'(?:\s*(?P<suffix>{_CURRENCY})(?!\w))?', re.I)
 _PAY = re.compile(r'\b(?:salary|salaries|pay|paid|compensation|wage|wages|remuneration|earnings|OTE|on[- ]target earnings|bonus|commission|stipend)\b', re.I)
@@ -71,7 +87,7 @@ _EMPLOYEE_PAY = re.compile(r'\b(?:salary|salaries|base\s+pay|pay\s+range|compens
 _MONEY_MARKER = re.compile(rf'{_CURRENCY}|{_UNIT}', re.I)
 _MEASUREMENT_MONEY = re.compile(
     r'\b(?:sq\.?\s*(?:ft|feet|m|meters?)|square\s+(?:feet|foot|meters?)|acres?|lbs?\.?|pounds?|'
-    r'kilograms?|kg|miles?|kilometers?|km)\b', re.I)
+    r'kilograms?|kg|liters?|litres?|miles?|kilometers?|km)\b', re.I)
 _BUSINESS_MONEY = re.compile(
     r'\b(?:capital\s+projects?|project\s+(?:value|values|budget|budgets|worth)|procurement\s+(?:spend|budget|risks?)|'
     r'annual\s+spend|managed\s+spend|budget(?:s|ed)?|revenue|assets?|sales|contract\s+value|cost\s+savings?|'
@@ -79,9 +95,11 @@ _BUSINESS_MONEY = re.compile(
     r'market\s+cap(?:italization)?|assets?\s+under\s+management|AUM|ARR|EBITDA|GMV|book\s+of\s+business|P\s*&\s*L)\b', re.I)
 _PERIODS = {
     'hour': r'(?:/\s*h(?:r|our)?\b|(?<=\d)\s*hr\b|\b(?:per|an?|each)\s+(?:hour|hr)\b|\bhourly\b|\b(?:per uur|pro Stunde|de l\'heure|por hora)\b|\bstündlich)',
+    'biweekly': r'\b(?:bi[- ]?weekly|every\s+(?:two|2)\s+weeks?|fortnightly)\b',
+    'semimonthly': r'\bsemi[- ]?monthly\b',
     'year': r'(?:/\s*(?:yr|year)\b|\b(?:per|an?|each)\s+(?:year|yr|annum)\b|\bannual(?:ly)?\b|\bLPA\b|\b(?:per jaar|pro Jahr|par an|al año|annuel(?:le)?|brut annuel)\b|\bjährlich)',
-    'month': r'(?:/\s*(?:mo|month)\b|\b(?:per|an?|each)\s+(?:month|mo)\b|\bmonthly\b|\b(?:per maand|pro Monat|par mois|al mes|mensuel(?:le)?|monatlich)\b)',
-    'week': r'(?:/\s*(?:wk|week)\b|\b(?:per|an?|each)\s+week\b|\bweekly\b)',
+    'week': r'(?:/\s*(?:wk|week)\b|\b(?:per|an?|each)\s+week\b|(?<!bi-)(?<!bi\s)(?<!bi)\bweekly\b)',
+    'month': r'(?:/\s*(?:mo|month)\b|\b(?:per|an?|each)\s+month\b|(?<!semi-)(?<!semi\s)(?<!semi)\bmonthly\b|\b(?:per maand|pro Monat|par mois|al mes|mensuel(?:le)?|monatlich)\b)',
     'day': r'(?:/\s*day\b|\b(?:per|an?|each)\s+day\b|\bdaily\b)',
 }
 
@@ -97,7 +115,7 @@ def currency_of(text):
     return next(iter(found)) if len(found) == 1 else None
 
 
-def amount(number, unit=None):
+def amount(number, unit=None, currency_hint=None):
     number = str(number).strip().replace(' ', '')
     if ',' in number and '.' in number:
         # Last separator is decimal when both locale separators occur.
@@ -105,11 +123,21 @@ def amount(number, unit=None):
     elif ',' in number:
         number = number.replace(',', '.') if len(number.rsplit(',', 1)[1]) in (1, 2) else number.replace(',', '')
     elif number.count('.') > 1 or ('.' in number and len(number.rsplit('.', 1)[1]) == 3):
-        number = number.replace('.', '')
+        # Preserve 3-decimal dollar/pound rates like "$40.323" (hourly wage precision) instead of scaling x1000.
+        int_part = number.split('.', 1)[0]
+        if currency_hint in ('USD', 'CAD', 'AUD', 'NZD', 'SGD', 'GBP', '$', 'US$', 'CA$', 'AU$', '£') and len(int_part) <= 2:
+            pass
+        else:
+            number = number.replace('.', '')
+    u = (unit or '').lower()
+    raw_val = Decimal(number)
+    # Guard against employer typo "$85,000K" where K is redundant on an already-thousands number.
+    if u == 'k' and raw_val >= 1000:
+        u = ''
     multipliers = {'k': 1000, 'm': 1_000_000, 'l': 100_000, 'lpa': 100_000,
                    'lakh': 100_000, 'lakhs': 100_000, 'lac': 100_000, 'lacs': 100_000,
                    'cr': 10_000_000, 'crore': 10_000_000, 'crores': 10_000_000}
-    value = Decimal(number) * multipliers.get((unit or '').lower(), 1)
+    value = raw_val * multipliers.get(u, 1)
     return int(value) if value == value.to_integral_value() else float(value)
 
 
@@ -152,18 +180,31 @@ def salary_candidates(text, field='description', source='jd'):
         # "401k" / "403(b)" are retirement plans, not pay.
         if re.match(r'\s*\(?\s*[kb]\s*\)?', text[match.end('n1'):match.end('n1') + 4], re.I) and g['n1'] in ('401', '403', '457'):
             continue
-        money_signal = g['c1'] or g['c2'] or g['suffix'] or g['u1'] or g['u2']
+        has_currency = bool(g['c1'] or g['c2'] or g['suffix'])
+        money_signal = has_currency or g['u1'] or g['u2']
+        # IRS tax form "1099" is not a salary amount.
+        if not has_currency and not g['n2'] and not g['u1'] and g['n1'] == '1099':
+            continue
+        # Bare unit tokens like "2K" (company name), "3M", "4M", "20L" without a currency sign require explicit pay label.
+        if not has_currency and (g['u1'] or g['u2']) and not re.search(
+                r'\b(?:salary|salaries|base\s+pay|pay\s+range|compensation|wages?|ctc|package|range)\b\s*[:\-–—]?\s*(?:is|of|between)?\s*$',
+                before[-45:], re.I):
+            continue
         # All bare numeric ranges require pay context, not merely plausible size.
         if not money_signal and not _PAY.search(before):
             continue
         # Bare numbers without currency symbol below 100 are only valid if explicitly paired with a pay period (e.g. "25/hr").
-        if not (g['c1'] or g['c2'] or g['suffix']) and not g['u1'] and not g['u2']:
+        if not has_currency and not g['u1'] and not g['u2']:
             try:
                 if float(g['n1'].replace(',', '')) < 100 and not any(re.search(pat, after[:30], re.I) for pat in _PERIODS.values()):
                     continue
             except ValueError:
                 pass
-        if re.match(r'\s*(?:%|years?\b|yrs?\b|days?\s+(?:of\s+)?(?:PTO|leave)|countries\b|employees\b|people\b)', after, re.I):
+        if re.match(r'\s*(?:%|years?\b|yrs?\b|(?:paid\s+)?(?:vacation|pto|holidays?|sick|personal|floating|leave)\b|countries\b|employees\b|people\b)', after, re.I):
+            continue
+        if not has_currency and re.match(r'\s*(?:days?|weeks?|months?|hours?|hrs?)\b', after, re.I):
+            continue
+        if not money_signal and re.search(r'\b(?:holidays?|vacation|pto|paid\s+time\s+off|sick\s+days?|parental\s+leave|personal\s+days?|floating)\b[^.\n]{0,30}$', before[-65:], re.I):
             continue
         if re.search(r'\b(?:401\s*\(?k\)?|funding|funded|raised|revenue|valuation|budget|sales target|insurance coverage|life insurance|'
                      r'investors?|series [a-e]|seed|ARR|deals?|contracts? (?:worth|valued)|quota|pipeline|portfolio|assets under|AUM|'
@@ -183,15 +224,16 @@ def salary_candidates(text, field='description', source='jd'):
                 unit1 = unit2
             if unit1 and g['n2'] and not unit2:
                 unit2 = unit1
-            low = amount(g['n1'], unit1)
-            high = amount(g['n2'], unit2) if g['n2'] else low
+            cur_hint = (g['c1'] or g['c2'] or g['suffix'] or '').replace(' ', '').upper() or None
+            low = amount(g['n1'], unit1, cur_hint)
+            high = amount(g['n2'], unit2, cur_hint) if g['n2'] else low
             if g['n2'] and not unit1 and not unit2 and re.fullmatch(r'\d{1,3}', g['n1']) and re.search(r'[,\.]\d{3}$', g['n2']) and low * 1000 <= high:
                 low *= 1000
         except (InvalidOperation, ValueError):
             continue
         if low > high and g['n2'] and high > 0 and low <= 3 * high:
             low, high = high, low  # "$271,000 - $216,800": typed the wrong way round
-        if low > high or low < 0 or high > 1_000_000_000:
+        if low > high or low <= 0 or high <= 0 or high > 1_000_000_000:
             continue
         qualifiers = before[-40:].lower()
         if not g['n2']:
@@ -222,7 +264,8 @@ def salary_candidates(text, field='description', source='jd'):
         period = periods[0] if len(periods) == 1 else None
         currency = currency_of(match.group()) or currency_of(before[-20:])
         # Keep region qualification as verbatim context, never collapse distinct ranges.
-        region = re.search(r'(?:^|[.;\n])\s*([^\n;:.]{2,70}):\s*$', before)
+        region_win = text[max(snippet['start'], match.start() - 180):match.start()]
+        region = re.search(r'(?:^|[.;\n])\s*([^\n;:.]{2,110}):\s*(?:the\s+|for\s+this\s+)?[^:\n]{0,60}$', region_win, re.I)
         region_name = region.group(1).strip() if region else None
         if region_name and _PAY.search(region_name):
             # "New Jersey Base Pay Range:" names a region; "Salary:" / "Pay Range:" alone does not.
@@ -341,7 +384,7 @@ _WORK_PATTERNS = [
                           r'|\b(?:requires?|required)\s+(?:\w+\s+){0,3}(?:on[- ]?site|in[- ]office)\s+(?:attendance|presence|work)\b'
                           r'|\b(?:5|five)\s+days\s+(?:a\s+week\s+|per\s+week\s+)?in\s+(?:the|our)\s+office\b'
                           r'|\b(?:fully|100%)\s+(?:on[- ]?site|in[- ]office|in[- ]person)\b', re.I)),
-    ('Remote', re.compile(r'#LI[-_]Remote\b|(?:location|position\s+type)\s*:[^\n]{1,65}(?:[—–\-|,(]\s*)remote(?=\s*(?:[,|);/\n]|full[- ]?time|part[- ]?time|$))|\b(?:fully|100%)\s+remote\b|\bremote[- ](?:first|only|friendly|eligible)\b|\bremote\s+(?:role|position|job|work|opportunity|within)\b|\b(?:work from home|WFH)\b|\bremote\s+(?:in|across|from)\s+(?:the\s+)?(?:US|U\.S\.|USA|United States|UK|Canada|Europe|EMEA|LATAM|India|country)\b|\b(?:US|U\.S\.|USA)[- ]based\s+remote\b|\b(?:this|the)\s+(?:position|role|job|opportunity)\s+(?:is|can be)\s+(?:fully\s+|100%\s+)?(?:remote|performed remotely)\b|\bwork remotely from (?:anywhere|home)\b', re.I)),
+    ('Remote', re.compile(r'#LI[-_]Remote\b|(?:location|position\s+type)\s*:[^\n]{1,65}(?:[—–\-|,(]\s*)remote(?=\s*(?:[,|);/\n]|full[- ]?time|part[- ]?time|$))|\b(?:fully|100%)\s+remote\b|\bremote[- ](?:first|only|friendly|eligible)\b|\bremote\s+(?:role|position|job|opportunity|within)\b|\bremote\s+work\b(?!\s+(?:reimbursement|allowance|stipend|budget|policy|benefits?|equipment|credits?|expenses?))|\b(?:work from home|WFH)\b|\bremote\s+(?:in|across|from)\s+(?:the\s+)?(?:US|U\.S\.|USA|United States|UK|Canada|Europe|EMEA|LATAM|India|country)\b|\b(?:US|U\.S\.|USA)[- ]based\s+remote\b|\b(?:this|the)\s+(?:position|role|job|opportunity)\s+(?:is|can be)\s+(?:fully\s+|100%\s+)?(?:remote|performed remotely)\b|\bwork remotely from (?:anywhere|home)\b', re.I)),
 ]
 
 
@@ -412,9 +455,13 @@ def work_mode(text):
     return {'value': None, 'status': 'not_stated', 'source': None, 'evidence': None}
 
 
-_TITLE_TYPE_PATTERNS = [('internship', r'\b(?:internship|intern|co-op|stagiaire|Praktikum|Werkstudent(?:in)?|alternance|alternant(?:e)?)\b|\bstage\b(?=.*(?:\((?:H/F|F/H)\)|\bmois\b))|(?<=\(H/F\) - )stage\b|(?<=\(F/H\) - )stage\b'), ('part_time', r'\bpart[- ]time\b|\b(?:Teilzeit|temps partiel|media jornada|medio tiempo)\b'),
-                ('full_time', r'\bfull[- ]time\b|\b(?:Vollzeit|temps plein|tiempo completo|jornada completa)\b'), ('temporary', r'\b(?:temporary|seasonal)\s+(?:role|position|job|employment)\b'),
-                ('contract', r'\b(?:contract|freelance)\s+(?:role|position|job|employment)\b|\b(?:fixed[- ]term|contractor)\b')]
+_TITLE_TYPE_PATTERNS = [
+    ('internship', r'\b(?:internship|intern|co-op|stagiaire|Praktikum|Werkstudent(?:in)?|alternance|alternant(?:e)?)\b|\bstage\b(?=.*(?:\((?:H/F|F/H)\)|\bmois\b))|(?<=\(H/F\) - )stage\b|(?<=\(F/H\) - )stage\b'),
+    ('part_time', r'\bpart[- ]time\b|\(\s*P/?T\s*\)|\b(?:Teilzeit|temps partiel|media jornada|medio tiempo)\b'),
+    ('full_time', r'\bfull[- ]time\b|\(\s*F/?T\s*\)|\b(?:Vollzeit|temps plein|tiempo completo|jornada completa)\b'),
+    ('temporary', r'\b(?:temporary|seasonal)\s+(?:role|position|job|employment)\b'),
+    ('contract', r'\b(?:contract|freelance)\s+(?:role|position|job|employment)\b|\b(?:fixed[- ]term|contractor)\b'),
+]
 _DESCRIPTION_TYPE_PATTERNS = [('internship', r'\b(?:internship|co-op)\b|\bintern\s+(?:role|position|job|program)\b'),
                 ('part_time', r'\bpermanent\s+part[- ]time\b|\bpart[- ]time\s*\||\bpart[- ]time\s*,?\s*(?:(?:on[- ]?site|remote|hybrid|permanent|regular|hourly)\s*,?\s*)*(?:role|position|job|employment|schedule|opportunity|employee|perks)\b|\b(?:role|position|job|employment)\s+(?:is\s+)?(?:a\s+)?part[- ]time\b'),
                 ('full_time', r'\bpermanent\s+full[- ]time\b|\bfull[- ]time\s*(?:perm(?:anent)?|\|)|\b(?:on[- ]?site|remote|hybrid)\s*[,/|—–-]\s*full[- ]time\b(?!\s*(?:or|/|&)\s*part)|\bfull[- ]time\s*,?\s*(?:(?:on[- ]?site|remote|hybrid|permanent|regular|salaried|exempt)\s*,?\s*)*(?:role|position|job|opportunity|employee|hire)\b|\b(?:role|position|job|employment)\s+(?:is\s+)?(?:a\s+)?full[- ]time\b|(?:\b(?:en|contrat)\s+|\((?:H/F|F/H)\)[^\n]{0,40}?)\bCDI\b'),
@@ -485,10 +532,15 @@ _EXPERIENCE_PATTERNS = [
     re.compile(rf'\b{_YEARS}\s+(?:of\s+(?:\w+\s+){{0,3}}experience\s+)?with\s+(?:an?\s+)?(?:BS|BA|B\.S\.?|B\.A\.?|MS|MA|MBA|PhD|'
                r'bachelor\w*|master\w*|associate\w*|degree|high school|HS|GED)\b', re.I),
 ]
-# "For over 30 years, Acme has ...", "celebrating 100 years": the company's age, not a requirement.
-_HISTORY_BEFORE = re.compile(r'\b(?:for|over|nearly|almost|more than|than|past|last|celebrating|spent|since|founded|'
-                             r'anniversary|ago|history of|legacy of|in business(?: for)?)\s*(?:the\s+(?:past|last)\s+)?'
-                             r'(?:over\s+|nearly\s+|almost\s+|more than\s+)?$', re.I)
+# "For over 30 years, Acme has ...", "celebrating 100 years", "company with over 28 years of experience": the company's age, not a requirement.
+_HISTORY_BEFORE = re.compile(
+    r'\b(?:for|over|nearly|almost|more than|than|past|last|celebrating|spent|since|founded|'
+    r'anniversary|ago|history of|legacy of|in business(?: for)?|'
+    r'(?:company|firm|contractor|provider|manufacturer|leader|organization|organisation|business|agency)\s+'
+    r'(?:has|have|is|was|are|with)\s+(?:(?:over|more than|nearly|almost|at least)\s+)?)\s*'
+    r'(?:the\s+(?:past|last)\s+)?(?:over\s+|nearly\s+|almost\s+|more than\s+)?$', re.I)
+_COMPANY_TENURE_SENTENCE = re.compile(
+    r'\b(?:we\s+(?:have\s+been|are)|(?:company|firm|contractor|provider|manufacturer|agency|organization|organisation)\s+(?:with|has|have|serving))\b[^.\n]{0,60}$', re.I)
 
 
 def _years_value(token):
@@ -511,14 +563,14 @@ def experience_candidates(text):
             start = match.start('low')
             if any(abs(start - other) < 3 for other in seen):
                 continue
-            line_before = text[max(0, start - 40):start].rsplit('\n', 1)[-1]  # a heading above is not "for 30 years"
-            # Company histories run long ("for over 30 years"); "more than 1 year of experience" is a requirement.
-            long_span = low >= 10
-            if long_span and _HISTORY_BEFORE.search(line_before) and not re.search(
-                    r'\b(?:minimum|at least|requires?|required|must)\b', line_before, re.I):
+            line_before = text[max(0, start - 90):start].rsplit('\n', 1)[-1]  # a heading above is not "for 30 years"
+            if (_HISTORY_BEFORE.search(line_before) or (low >= 8 and _COMPANY_TENURE_SENTENCE.search(line_before))) and not re.search(
+                    r'\b(?:minimum|at least|requires?|required|must|candidate|you\s+have|bringing|bring)\b', line_before[-45:], re.I):
                 continue
-            following = text[match.end():match.end() + 40]
-            if long_span and re.match(r'\s*(?:of\s+)?(?:serving|helping|providing|delivering|bringing|experience across|combined experience)\b', following, re.I) \
+            following = text[match.end():match.end() + 45]
+            if re.match(r'\s*(?:in\s+a\s+row|next\s+\d+\s+years)\b', following, re.I):
+                continue
+            if (low >= 10 and re.match(r'\s*(?:of\s+)?(?:serving|helping|providing|delivering|bringing|experience across|combined experience)\b', following, re.I)) \
                     or ('experience' not in match.group().lower() and not match.groupdict().get('plus') and
                         re.match(r'\s*(?:of\s+)?(?:continuous|growth|history|service|operation|excellence|innovation|building)\b', following, re.I)):
                 continue
@@ -537,10 +589,11 @@ _SECTION_VOCAB = {
         r'(?:preferred|desired|desirable|additional|bonus|ideal)\s+(?:qualifications?|requirements?|skills?|experience|expeirence)(?:\s+(?:and|&)\s+(?:skills?|experience|expeirence|qualifications?))?',
         r'nice[- ]to[- ]haves?', r'bonus(?: points)?(?: if you have)?', rf'(?:it{_APOS}s )?a plus(?: if you have)?', r'pluses',
         rf'while not required,? (?:it{_APOS}s )?(?:an? )?(?:added )?plus if you (?:also )?have', r'extra credit', r'good to have',
+        r'we\s+value',
     ],
     'key_responsibilities': [
         r'(?:key |main |primary |core |essential )?(?:responsibilities|duties)(?:\s+(?:and|&)\s+(?:responsibilities|duties))?',
-        r'essential\s+job\s+duties', r'about\s+this\s+role',
+        r'essential\s+job\s+(?:duties|functions)', r'about\s+this\s+role',
         rf'what you{_APOS}ll (?:do|be doing)(?: at [^\n:]{{1,50}})?', r'what you will (?:do|be doing)', r'(?:the|your) role(?:\s+at\s+[^\n:]{1,50})?',
         r'role responsibilities', rf'(?:the )?impact you{_APOS}ll have', r'(?:the )?impact you will (?:have|make)', r'your impact',
         r'a typical day', r'day[- ]to[- ]day', r'in this role,? you will', r'job duties',
@@ -549,6 +602,7 @@ _SECTION_VOCAB = {
     ],
     'basic_qualifications': [
         r'(?:basic|minimum|required|essential|key|core|mandatory|must[- ]have)\s+(?:qualifications?|requirements?|skills?|experience|expeirence)(?:\s+(?:and|&)\s+(?:skills?|experience|expeirence|qualifications?))?',
+        r'(?:qualifications?\s+)?you\s+must\s+have',
         r'qualifications?', r'requirements?', r'job requirements',
         r'(?:skills|experience|education)\s*(?:&|and)\s*(?:qualifications?|experience|skills|education|requirements?|abilities)',
         rf'what you{_APOS}ll need', r'what you need(?: to succeed)?', rf'what we{_APOS}re looking for', r'what we look for',
@@ -590,6 +644,17 @@ _QUALIFICATION_WORDS = re.compile(r'\b(?:experience|degree|knowledge|familiar(?:
                                   r'understanding|license|MBA|bachelor|master)\b', re.I)
 
 
+_COLONLESS_INLINE = {
+    'basic_qualifications': re.compile(rf'(?:^|(?<=[\s.!?]))(?P<h>YOU MUST HAVE|What you{_APOS}ll bring|What you will bring|What you{_APOS}ll need|What you will need|What we{_APOS}re looking for|Who you are|WHO YOU ARE|QUALIFICATIONS|REQUIREMENTS)(?=\s+[A-Z0-9•\-\*])'),
+    'preferred_qualifications': re.compile(r'(?:^|(?<=[\s.!?]))(?P<h>WE VALUE|Nice to have|NICE TO HAVE|BONUS POINTS)(?=\s+[A-Z0-9•\-\*])'),
+    'key_responsibilities': re.compile(rf'(?:^|(?<=[\s.!?]))(?P<h>What you{_APOS}ll do|What you will do|WHAT YOU{_APOS}LL DO|WHAT YOU WILL DO|ESSENTIAL JOB FUNCTIONS|KEY RESPONSIBILITIES)(?=\s+[A-Z0-9•\-\*])'),
+}
+_COLONLESS_STOP = re.compile(
+    r'(?:^|(?<=[\s.!?]))(?P<h>WHAT WE OFFER|What we offer|BENEFITS(?: AND PERKS)?|COMPENSATION(?: AND BENEFITS)?|'
+    r'EQUAL (?:EMPLOYMENT )?OPPORTUNITY|ABOUT (?:US|THE COMPANY|[A-Z][A-Z0-9&.-]{1,25})|About (?:us|the company))(?=\s+[A-Z0-9•\-\*])'
+)
+
+
 def section_fields(text):
     """Headed qualification/responsibility blocks; each runs until the next heading of any kind."""
     lined = text.count('\n') >= 3
@@ -597,8 +662,11 @@ def section_fields(text):
     for field, (line_pattern, inline_pattern) in _FIELD_HEADINGS.items():
         for pattern in ((line_pattern, inline_pattern) if lined else (inline_pattern,)):
             starts.extend((m.start('h'), m.end(), field) for m in pattern.finditer(text))
+    for field, cpat in _COLONLESS_INLINE.items():
+        starts.extend((m.start('h'), m.end(), field) for m in cpat.finditer(text))
     for pattern in (_STOP_HEADINGS if lined else _STOP_HEADINGS[1:]):
         stops.extend(m.start('h') for m in pattern.finditer(text))
+    stops.extend(m.start('h') for m in _COLONLESS_STOP.finditer(text))
     if lined:
         stops.extend(m.start() for m in _GENERIC_HEADING.finditer(text))
     # Longest heading first at each position; a heading inside another one ("Qualifications"
@@ -690,6 +758,10 @@ def format_salary(low, high, currency=None, period=None):
         amount_text = money(low if low is not None else high)
     if not amount_text:
         return ''
+    if period == 'biweekly':
+        return f'{amount_text} bi-weekly'
+    if period == 'semimonthly':
+        return f'{amount_text} semi-monthly'
     return f'{amount_text} per {period}' if period else amount_text
 
 
@@ -792,7 +864,14 @@ def _rules(text, title, source, location=''):
                 obj.update(value=fallback, source='board_field', status='explicit',
                            evidence={'field': key, 'value': source.get(key)})
     education = []
-    for match in re.finditer(r"\b(?:bachelor'?s?|master'?s?|Ph\.?D\.?|doctorate|associate'?s?|advanced degree|university degree|college degree|high school diploma|GED)(?:\s+degree)?\b|\bdegree\s+in\s+(?:computer science|data science|engineering|chemical engineering|mathematics|statistics|physics|science|chemistry|biology|stem|business|finance|accounting|economics|supply chain|logistics|operations|veterinary|nursing|radiologic|human resources|marketing|law|information technology)\b", text, re.I):
+    for match in re.finditer(
+        rf"\b(?:bachelor{_APOS}s(?:\s+degree)?|master{_APOS}s(?:\s+(?:degree|in|of|preferred|required|or\s+(?:higher|equivalent)))|Ph\.?D\.?|doctorate|associate{_APOS}s\s+degree|advanced\s+degree|university\s+degree|college\s+degree|high\s+school\s+diploma|GED)\b"
+        r"|\bdegree\s+in\s+(?:computer science|data science|engineering|chemical engineering|mathematics|statistics|physics|science|chemistry|biology|stem|business|finance|accounting|economics|supply chain|logistics|operations|veterinary|nursing|radiologic|human resources|marketing|law|information technology)\b",
+        text, re.I,
+    ):
+        # Skip non-degree phrases like "Old Masters", "master data", "Master File", "MS Office", state "MS".
+        if re.match(rf"master{_APOS}s?\b", match.group(), re.I) and re.search(r"\b(?:old|material|product|scrum|web|post|pay|task|data|file)\s+$", text[max(0, match.start() - 15):match.start()], re.I):
+            continue
         education.append({'value': match.group(), 'requirement': requirement(text, match.start(), match.end()),
                           'evidence': evidence(text, match.start(), match.end(), context=True), 'source': 'jd'})
     return {'version': VERSION, 'salary_candidates': salaries, 'skills': skills,
@@ -815,7 +894,7 @@ _DOLLAR_COUNTRIES = [
     ('HKD', re.compile(r'\bhong kong\b', re.I)),
 ]
 # Plausible pay per period in major currencies; outside these it is a typo or not pay.
-_PAY_BOUNDS = {'hour': (7, 1000), 'day': (40, 10_000), 'week': (150, 40_000), 'month': (400, 200_000), 'year': (8_000, 1_500_000)}
+_PAY_BOUNDS = {'hour': (7, 500), 'day': (40, 10_000), 'week': (150, 40_000), 'biweekly': (300, 60_000), 'semimonthly': (300, 60_000), 'month': (400, 200_000), 'year': (10_000, 1_500_000)}
 _PAY_CURRENCIES = {'USD', 'CAD', 'AUD', 'NZD', 'SGD', 'GBP', 'EUR', 'CHF'}
 _REGION_STOP = {'base', 'pay', 'range', 'salary', 'total', 'compensation', 'for', 'the', 'and', 'in', 'of', 'this', 'role',
                 'position', 'annual', 'hourly', 'zone', 'tier', 'location', 'locations', 'based', 'candidates', 'market'}
@@ -853,24 +932,34 @@ def _resolve(candidate, location):
         c['currency'] = local_currency(location)
         c['currency_inferred'] = bool(c['currency'])
     top = c['max'] if c['max'] is not None else c['min']
-    if top is None:
+    low = c['min'] if c['min'] is not None else c['max']
+    if top is None or low is None or low <= 0 or top <= 0 or top < low:
+        return None
+    # Unmarked non-currency tokens ("2K", "3M", "20L") must never survive as salary without a real currency or pay label.
+    if not c.get('currency') and not c.get('labeled'):
         return None
     if c.get('currency') in _PAY_CURRENCIES or (not c.get('currency') and c.get('marked')):
         if c.get('period') and not _PAY_BOUNDS[c['period']][0] <= top <= _PAY_BOUNDS[c['period']][1]:
-            # "$60,000 - $80,000 per hour": the period word belonged to another amount.
+            # "$60,000 - $80,000 per hour": the period word belonged to another amount; discard impossible extremes.
+            if top > 1_500_000 and c.get('currency') in _PAY_CURRENCIES:
+                return None
             c['period'] = None
         if not c.get('period'):
-            c['period'] = 'year' if top >= 15_000 else 'hour' if 7 <= top <= 250 else None
+            c['period'] = 'year' if 15_000 <= top <= 1_500_000 else 'hour' if 7 <= top <= 250 else None
             c['period_inferred'] = bool(c['period'])
         if not c.get('period'):
             return None
         # Guard against nonsensical annual values (e.g. "$45 - $80 per year" or "$12 per year").
-        if c['period'] == 'year' and top < 10_000:
+        if c['period'] == 'year' and (low < 10_000 or top < 15_000):
             if 7 <= top <= 250:
                 c['period'] = 'hour'
                 c['period_inferred'] = True
             else:
                 return None
+        if c['period'] == 'hour' and (low < 7 or top > 500):
+            return None
+        if c['period'] == 'day' and low < 40:
+            return None
     if c.get('currency') and c.get('period'):
         c['status'] = 'explicit' if not (c.get('currency_inferred') or c.get('period_inferred')) else 'inferred'
     c['text'] = format_salary(c['min'], c['max'], c.get('currency'), c.get('period'))
@@ -894,11 +983,16 @@ def select_salary(candidates, location=''):
         pool = [c for c in pool if c.get('labeled')]  # and alone count only right after "Salary:" / "Pay
     resolved = [r for r in (_resolve(c, location) for c in pool) if r]
     if len(resolved) > 1:
-        # Per-region ranges ("New Jersey Base Pay Range: ..."): the one for the job's own region.
+        # Per-region ranges ("San Francisco, CA, Mountain View, CA, and Seattle, WA: ..."): match the job's city/state.
         place = (location or '').lower()
-        local = [c for c in resolved if c.get('location') and any(
-            len(word) > 2 and re.search(rf'\b{re.escape(word)}\b', place)
-            for word in re.findall(r'[a-z]+', c['location'].lower()) if word not in _REGION_STOP)]
+        city_tok = place.split(',')[0].strip()
+        local = []
+        if len(city_tok) > 2:
+            local = [c for c in resolved if c.get('location') and re.search(rf'\b{re.escape(city_tok)}\b', c['location'].lower())]
+        if not local:
+            local = [c for c in resolved if c.get('location') and any(
+                len(word) > 2 and re.search(rf'\b{re.escape(word)}\b', place)
+                for word in re.findall(r'[a-z]+', c['location'].lower()) if word not in _REGION_STOP)]
         if local and len({(c['min'], c['max']) for c in local}) == 1:
             resolved = local[:1]
     if not resolved:
@@ -1027,15 +1121,16 @@ def project(raw, result, text, original, source, key):
 _EDU_DEGREE_PATTERNS = [
     # Case-insensitive spelled-out degree phrases (never match bare "Associate" or English words like "as", "be", "me")
     (re.compile(r"\b(?:Doctorate|Doctor\s+of\s+Philosophy)\b", re.I), "PhD"),
-    (re.compile(r"\b(?:Master'?s?\s+degree|Master\s+of\s+(?:Science|Arts|Engineering|Technology|Business\s+Administration))\b", re.I), "Master's Degree"),
+    (re.compile(rf"\b(?:Master{_APOS}s?\s+degree|Master\s+of\s+(?:Science|Arts|Engineering|Technology|Business\s+Administration))\b", re.I), "Master's Degree"),
     (re.compile(r"\bAdvanced\s+Degree\b", re.I), "Advanced Degree"),
-    (re.compile(r"\b(?:Bachelor'?s?\s+degree|Bachelor\s+of\s+(?:Science|Arts|Engineering|Technology|Business))\b", re.I), "Bachelor's Degree"),
-    (re.compile(r"\b(?:Associate'?s?\s+degree|Associate\s+of\s+(?:Science|Arts))\b", re.I), "Associate's Degree"),
+    (re.compile(rf"\b(?:Bachelor{_APOS}s?\s+degree|Bachelor\s+of\s+(?:Science|Arts|Engineering|Technology|Business))\b", re.I), "Bachelor's Degree"),
+    (re.compile(rf"\b(?:Associate{_APOS}s?\s+degree|Associate\s+of\s+(?:Science|Arts))\b", re.I), "Associate's Degree"),
     (re.compile(r"\b(?:High\s+School\s+Diploma|GED)\b", re.I), "High School / GED"),
-    # Case-sensitive degree abbreviations (dotted forms for 2-letter combos to prevent matching "AS", "BE", "ME", "MA", "BA")
+    # Case-sensitive degree abbreviations: require dotted forms for 2-letter codes so "MS Office", "MS Excel",
+    # state "MS", "MA", "ME", "BA", "BE" never become degrees. Bare BS/MS allowed only with explicit degree context.
     (re.compile(r"\b(?:Ph\.?D\.?)\b"), "PhD"),
-    (re.compile(r"\b(?:M\.?S\.?|M\.?Sc\.?|M\.?Tech\.?|MBA|M\.E\.|M\.A\.)\b"), "Master's Degree"),
-    (re.compile(r"\b(?:B\.?S\.?|B\.?Sc\.?|B\.?Tech\.?|B\.E\.|B\.A\.)\b"), "Bachelor's Degree"),
+    (re.compile(r"\b(?:M\.S\.|M\.Sc\.|M\.Tech\.|MBA|M\.E\.|M\.A\.)\b|\bMS\s+(?:degree|in\s+[A-Z]|or\s+(?:Ph\.?D|higher))\b"), "Master's Degree"),
+    (re.compile(r"\b(?:B\.S\.|B\.Sc\.|B\.Tech\.|B\.E\.|B\.A\.)\b|\bBS\s+(?:degree|in\s+[A-Z]|/\s*BA|or\s+(?:MS|higher|equivalent))\b"), "Bachelor's Degree"),
     (re.compile(r"\b(?:A\.S\.|A\.A\.)\b"), "Associate's Degree"),
     (re.compile(r"\b(?:University|College)\s+Degree\b", re.I), "College Degree"),
     (re.compile(r"\bDegree\s+in\s+(?:Computer Science|Data Science|Engineering|Chemical Engineering|Mathematics|Statistics|Physics|Science|Chemistry|Biology|STEM|Business|Finance|Accounting|Economics|Supply Chain|Logistics|Operations|Veterinary|Nursing|Radiologic|Human Resources|Marketing|Law|Information Technology)\b", re.I), "College Degree"),
@@ -1119,11 +1214,14 @@ def extract_schedule(text: str) -> str | None:
     if not text:
         return None
     m = re.search(r'\b(?:shift\s*:\s*[^\n.;|]{3,45}|(?:mon(?:day)?\s*[-–to]+\s*fri(?:day)?|first shift|second shift|third shift|night shift|day shift|swing shift|on[- ]call\s+rotation))\b', text, re.I)
-    return m.group(0).strip()[:60] if m else None
+    if not m:
+        return None
+    val = re.split(r'\s+(?:compensation|benefits|pay|salary|location|department|about|summary|responsibilities|qualifications|overview|employment\s+type|job\s+type)\b', m.group(0), maxsplit=1, flags=re.I)[0]
+    return val.strip(' ,:&-–—')[:60] or None
 
 
 def _canonical_edu_label(val: str) -> str:
-    low = val.strip().lower()
+    low = val.replace('\u2019', "'").strip().lower()
     if low in _CANONICAL_EDU_MAP:
         return _CANONICAL_EDU_MAP[low]
     for pat, label in _EDU_DEGREE_PATTERNS:
@@ -1151,7 +1249,7 @@ def _extract_study_details(text, existing_edu, basic_q, pref_q):
     degrees = []
     for item in (existing_edu or []):
         # Ignore bare "associate" from legacy regex unless paired with "degree"
-        if str(item).strip().lower() in ("associate", "associates", "associate's"):
+        if str(item).replace('\u2019', "'").strip().lower() in ("associate", "associates", "associate's"):
             continue
         canon = _canonical_edu_label(str(item))
         if canon and canon not in degrees:

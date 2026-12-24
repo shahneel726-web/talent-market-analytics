@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safe, batched, dry-run-first Neon extraction backfill (jd-v10).
+"""Safe, batched, dry-run-first Neon extraction backfill (jd-v11).
 
 Capabilities:
   1. Rich-description shards (DB2-DB5): re-extract h1b_status, visa_sponsorship_status,
@@ -150,6 +150,26 @@ def backfill_metadata_shard(conn, name: str, company_idx: dict, *, apply: bool, 
                 "UPDATE public.jobs SET extraction = extraction - 'education' WHERE extraction->>'education' = ANY(%s)",
                 (list(FABRICATED_EDU_STRINGS),),
             )
+        # Canonicalize enum drift on metadata shards too (case-insensitive)
+        cur.execute("""
+            UPDATE public.jobs SET
+              work_mode = CASE lower(trim(work_mode))
+                WHEN 'onsite' THEN 'Onsite' WHEN 'on-site' THEN 'Onsite' WHEN 'on site' THEN 'Onsite'
+                WHEN 'remote' THEN 'Remote' WHEN 'hybrid' THEN 'Hybrid' ELSE work_mode END,
+              job_type = CASE lower(replace(replace(trim(job_type), '-', ' '), '_', ' '))
+                WHEN 'full time' THEN 'full_time' WHEN 'part time' THEN 'part_time'
+                ELSE job_type END,
+              salary_period = CASE lower(trim(salary_period))
+                WHEN 'annual' THEN 'year' WHEN 'annually' THEN 'year' WHEN 'yearly' THEN 'year'
+                WHEN 'hourly' THEN 'hour' WHEN 'monthly' THEN 'month'
+                WHEN 'bi-weekly' THEN 'biweekly' WHEN 'semi-monthly' THEN 'semimonthly'
+                ELSE salary_period END
+            WHERE (work_mode IS NOT NULL AND lower(trim(work_mode)) IN ('onsite','remote','hybrid','on-site','on site')
+                   AND work_mode NOT IN ('Onsite','Remote','Hybrid'))
+               OR (job_type IS NOT NULL AND lower(replace(replace(trim(job_type), '-', ' '), '_', ' ')) IN ('full time','part time')
+                   AND job_type NOT IN ('full_time','part_time'))
+               OR (salary_period IS NOT NULL AND lower(trim(salary_period)) IN ('annual','annually','yearly','hourly','monthly','bi-weekly','semi-monthly'))
+        """)
         if ind_candidates:
             for i in range(0, len(ind_candidates), 1000):
                 batch = ind_candidates[i:i + 1000]
@@ -197,18 +217,50 @@ def _junk_salary_text(sal, smin, smax) -> bool:
     return bool(text) and smin is None and smax is None and not re.search(r"[$£€₹¥]|\d{3}|\b\d+\s*k\b", text, re.I)
 
 
-def _implausible_salary(smin, smax) -> bool:
-    """No pay is 2 a period or 7e18 a year: corrupt values, whatever produced them."""
+def _implausible_salary(smin, smax, scur=None, sper=None) -> bool:
+    """Reject corrupt, zero, inverted, placeholder, or unit-mismatched salaries."""
+    if smin is not None and float(smin) <= 0:
+        return True
+    if smax is not None and float(smax) <= 0:
+        return True
+    if smin is not None and smax is not None and float(smax) < float(smin):
+        return True
     values = [float(v) for v in (smin, smax) if v is not None]
-    return bool(values) and (max(values) < 7 or max(values) > 5_000_000)
+    if not values:
+        return False
+    mn, mx = min(values), max(values)
+    per = str(sper or "").lower().strip()
+    cur = str(scur or "USD").upper().strip()
+    if mx > 5_000_000 and cur in ("USD", "CAD", "GBP", "EUR", "AUD"):
+        return True
+    if "hour" in per and (mn < 7 or mx > 500):
+        return True
+    if "day" in per and mn < 40:
+        return True
+    if per in ("biweekly", "semimonthly") and mn < 300:
+        return True
+    if per in ("year", "yearly", "annual", "annually") and (mn < 10_000 or mx < 15_000):
+        return True
+    if "hour" not in per and "day" not in per and mn < 500:
+        return True
+    return False
+
+
+def _implausible_experience(emin, emax) -> bool:
+    if emin is not None and (float(emin) < 0 or float(emin) > 20):
+        return True
+    if emax is not None and (float(emax) < 0 or float(emax) > 25):
+        return True
+    if emin is not None and emax is not None and float(emax) < float(emin):
+        return True
+    return False
 
 
 def _enrich_worker(item: tuple) -> tuple:
     (jid, board, title, comp, loc, desc, wm, jt, sal, smin, smax, scur, sper,
      exp, emin, emax, bq, pq, kr, sk_req, sk_pref, h1b, visa, ext) = item
     ext_dict = dict(ext) if isinstance(ext, dict) else {}
-    # Extract from the description alone first: the stored salary may be a legacy guess, and the
-    # engine treats a passed-in salary string as board data.
+    # Extract from the description alone first: stored salary/experience/work_mode may be legacy guesses.
     raw = {
         "job_id": jid, "source_board": board or "", "job_title": title or "",
         "company": comp or "", "location": loc or "", "description": desc or "",
@@ -217,13 +269,36 @@ def _enrich_worker(item: tuple) -> tuple:
     }
     enr = enrich_record(raw)
     found_salary = enr.get("salary_min") is not None or enr.get("salary_max") is not None
+    # Guard newly extracted salary with the same plausibility checks
+    if found_salary and _implausible_salary(enr.get("salary_min"), enr.get("salary_max"), enr.get("salary_currency"), enr.get("salary_period")):
+        enr["salary"] = ""
+        enr["salary_min"] = None
+        enr["salary_max"] = None
+        enr["salary_currency"] = ""
+        enr["salary_period"] = ""
+        found_salary = False
     found_exp = enr.get("experience_min") is not None
-    # When the description states pay next to a number the engine could not read, keep what is stored.
+    if found_exp and _implausible_experience(enr.get("experience_min"), enr.get("experience_max")):
+        enr["experience"] = ""
+        enr["experience_min"] = None
+        enr["experience_max"] = None
+        found_exp = False
+    enr["_replace_salary"] = found_salary
     enr["_clear_salary"] = not found_salary and (
-        _implausible_salary(smin, smax) or _junk_salary_text(sal, smin, smax)
+        _implausible_salary(smin, smax, scur, sper) or _junk_salary_text(sal, smin, smax)
         or (_legacy_salary(desc, smin, smax) and not _PAY_STATED.search(desc or "")))
-    # Experience years with no stored text behind them came from the old parser ("18 years of age").
-    enr["_clear_experience"] = not found_exp and emin is not None and not str(exp or "").strip()
+    enr["_replace_experience"] = found_exp
+    enr["_clear_experience"] = not found_exp and (
+        _implausible_experience(emin, emax) or (emin is not None and not str(exp or "").strip()))
+    # Check if work_mode came from explicit JD label/prose so it overrides stale legacy values (e.g. Nebius)
+    try:
+        ej = json.loads(enr.get("extraction_json") or "{}")
+    except Exception:
+        ej = {}
+    wm_meta = ej.get("work_mode") if isinstance(ej.get("work_mode"), dict) else {}
+    jt_meta = ej.get("job_type") if isinstance(ej.get("job_type"), dict) else {}
+    enr["_replace_wm"] = bool(enr.get("work_mode") and wm_meta.get("source") in ("jd_label", "jd"))
+    enr["_replace_jt"] = bool(enr.get("employment_type") and jt_meta.get("source") in ("jd_label", "jd"))
     return (item, enr)
 
 
@@ -261,27 +336,53 @@ def backfill_rich_shard(conn, name: str, company_obs: list[dict], company_idx: d
                 UPDATE public.jobs SET
                   h1b_status = %(h1b)s::text,
                   visa_sponsorship_status = %(visa)s::text,
-                  work_mode = CASE WHEN coalesce(trim(work_mode),'') = '' AND %(wm)s::text IS NOT NULL THEN %(wm)s::text ELSE work_mode END,
-                  job_type = CASE WHEN coalesce(trim(job_type),'') = '' AND %(jt)s::text IS NOT NULL THEN %(jt)s::text ELSE job_type END,
+                  work_mode = CASE WHEN %(replace_wm)s THEN %(wm)s::text
+                                   WHEN coalesce(trim(work_mode),'') = '' AND %(wm)s::text IS NOT NULL THEN %(wm)s::text
+                                   ELSE CASE lower(trim(work_mode))
+                                     WHEN 'onsite' THEN 'Onsite' WHEN 'on-site' THEN 'Onsite' WHEN 'on site' THEN 'Onsite'
+                                     WHEN 'remote' THEN 'Remote' WHEN 'hybrid' THEN 'Hybrid' ELSE work_mode END
+                              END,
+                  is_remote = CASE WHEN %(replace_wm)s THEN (%(wm)s::text = 'Remote')
+                                   WHEN coalesce(trim(work_mode),'') = '' AND %(wm)s::text IS NOT NULL THEN (%(wm)s::text = 'Remote')
+                                   ELSE is_remote END,
+                  job_type = CASE WHEN %(replace_jt)s THEN %(jt)s::text
+                                  WHEN coalesce(trim(job_type),'') = '' AND %(jt)s::text IS NOT NULL THEN %(jt)s::text
+                                  ELSE CASE lower(replace(replace(trim(job_type), '-', ' '), '_', ' '))
+                                    WHEN 'full time' THEN 'full_time' WHEN 'part time' THEN 'part_time'
+                                    ELSE job_type END
+                             END,
                   salary = CASE WHEN %(clear_sal)s THEN NULL
-                                WHEN coalesce(trim(salary),'') = '' AND %(sal)s::text IS NOT NULL THEN %(sal)s::text ELSE salary END,
+                                WHEN %(replace_sal)s THEN %(sal)s::text
+                                ELSE salary END,
                   salary_min = CASE WHEN %(clear_sal)s THEN NULL
-                                    WHEN salary_min IS NULL AND %(smin)s::real IS NOT NULL THEN %(smin)s::real ELSE salary_min END,
+                                    WHEN %(replace_sal)s THEN %(smin)s::real
+                                    ELSE salary_min END,
                   salary_max = CASE WHEN %(clear_sal)s THEN NULL
-                                    WHEN salary_max IS NULL AND %(smax)s::real IS NOT NULL THEN %(smax)s::real ELSE salary_max END,
+                                    WHEN %(replace_sal)s THEN %(smax)s::real
+                                    ELSE salary_max END,
                   salary_currency = CASE WHEN %(clear_sal)s THEN NULL
-                                         WHEN coalesce(trim(salary_currency),'') = '' AND %(scur)s::text IS NOT NULL THEN %(scur)s::text ELSE salary_currency END,
+                                         WHEN %(replace_sal)s THEN %(scur)s::text
+                                         ELSE salary_currency END,
                   salary_period = CASE WHEN %(clear_sal)s THEN NULL
-                                       WHEN coalesce(trim(salary_period),'') = '' AND %(sper)s::text IS NOT NULL THEN %(sper)s::text ELSE salary_period END,
+                                       WHEN %(replace_sal)s THEN %(sper)s::text
+                                       ELSE CASE lower(trim(salary_period))
+                                         WHEN 'annual' THEN 'year' WHEN 'annually' THEN 'year' WHEN 'yearly' THEN 'year'
+                                         WHEN 'hourly' THEN 'hour' WHEN 'monthly' THEN 'month'
+                                         WHEN 'bi-weekly' THEN 'biweekly' WHEN 'semi-monthly' THEN 'semimonthly'
+                                         ELSE salary_period END
+                                  END,
                   experience = CASE WHEN %(clear_exp)s THEN NULL
-                                    WHEN coalesce(trim(experience),'') = '' AND %(exp)s::text IS NOT NULL THEN %(exp)s::text ELSE experience END,
+                                    WHEN %(replace_exp)s THEN %(exp)s::text
+                                    ELSE experience END,
                   experience_min = CASE WHEN %(clear_exp)s THEN NULL
-                                        WHEN experience_min IS NULL AND %(emin)s::real IS NOT NULL THEN %(emin)s::real ELSE experience_min END,
+                                        WHEN %(replace_exp)s THEN %(emin)s::real
+                                        ELSE experience_min END,
                   experience_max = CASE WHEN %(clear_exp)s THEN NULL
-                                        WHEN experience_max IS NULL AND %(emax)s::real IS NOT NULL THEN %(emax)s::real ELSE experience_max END,
-                  basic_qualifications = CASE WHEN coalesce(trim(basic_qualifications),'') = '' AND %(bq)s::text IS NOT NULL THEN %(bq)s::text ELSE basic_qualifications END,
-                  preferred_qualifications = CASE WHEN coalesce(trim(preferred_qualifications),'') = '' AND %(pq)s::text IS NOT NULL THEN %(pq)s::text ELSE preferred_qualifications END,
-                  key_responsibilities = CASE WHEN coalesce(trim(key_responsibilities),'') = '' AND %(kr)s::text IS NOT NULL THEN %(kr)s::text ELSE key_responsibilities END,
+                                        WHEN %(replace_exp)s THEN %(emax)s::real
+                                        ELSE experience_max END,
+                  basic_qualifications = CASE WHEN %(bq)s::text IS NOT NULL THEN %(bq)s::text ELSE basic_qualifications END,
+                  preferred_qualifications = CASE WHEN %(pq)s::text IS NOT NULL THEN %(pq)s::text ELSE preferred_qualifications END,
+                  key_responsibilities = CASE WHEN %(kr)s::text IS NOT NULL THEN %(kr)s::text ELSE key_responsibilities END,
                   extraction = %(ext)s::jsonb,
                   updated_at = now()
                 WHERE id = %(id)s::text
@@ -380,10 +481,15 @@ def backfill_rich_shard(conn, name: str, company_obs: list[dict], company_idx: d
             if apply:
                 updates.append({
                     "id": jid, "h1b": new_h1b, "visa": new_visa,
-                    "wm": enr.get("work_mode") or None, "jt": enr.get("employment_type") or None,
+                    "replace_wm": bool(enr.get("_replace_wm")),
+                    "wm": enr.get("work_mode") or None,
+                    "replace_jt": bool(enr.get("_replace_jt")),
+                    "jt": enr.get("employment_type") or None,
+                    "replace_sal": bool(enr.get("_replace_salary")),
                     "clear_sal": bool(enr.get("_clear_salary")),
                     "sal": enr.get("salary") or None, "smin": enr.get("salary_min"), "smax": enr.get("salary_max"),
                     "scur": enr.get("salary_currency") or None, "sper": enr.get("salary_period") or None,
+                    "replace_exp": bool(enr.get("_replace_experience")),
                     "clear_exp": bool(enr.get("_clear_experience")),
                     "exp": enr.get("experience") or None, "emin": enr.get("experience_min"), "emax": enr.get("experience_max"),
                     "bq": enr.get("basic_qualifications") or None, "pq": enr.get("preferred_qualifications") or None,
@@ -398,6 +504,28 @@ def backfill_rich_shard(conn, name: str, company_obs: list[dict], company_idx: d
           executor.shutdown(wait=True)
     if apply:
         flush()
+        # Normalize enum drift on short-description/non-rich rows on DB2-DB5 as well
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE public.jobs SET
+                  work_mode = CASE lower(trim(work_mode))
+                    WHEN 'onsite' THEN 'Onsite' WHEN 'on-site' THEN 'Onsite' WHEN 'on site' THEN 'Onsite'
+                    WHEN 'remote' THEN 'Remote' WHEN 'hybrid' THEN 'Hybrid' ELSE work_mode END,
+                  job_type = CASE lower(replace(replace(trim(job_type), '-', ' '), '_', ' '))
+                    WHEN 'full time' THEN 'full_time' WHEN 'part time' THEN 'part_time'
+                    ELSE job_type END,
+                  salary_period = CASE lower(trim(salary_period))
+                    WHEN 'annual' THEN 'year' WHEN 'annually' THEN 'year' WHEN 'yearly' THEN 'year'
+                    WHEN 'hourly' THEN 'hour' WHEN 'monthly' THEN 'month'
+                    WHEN 'bi-weekly' THEN 'biweekly' WHEN 'semi-monthly' THEN 'semimonthly'
+                    ELSE salary_period END
+                WHERE (work_mode IS NOT NULL AND lower(trim(work_mode)) IN ('onsite','remote','hybrid','on-site','on site')
+                       AND work_mode NOT IN ('Onsite','Remote','Hybrid'))
+                   OR (job_type IS NOT NULL AND lower(replace(replace(trim(job_type), '-', ' '), '_', ' ')) IN ('full time','part time')
+                       AND job_type NOT IN ('full_time','part_time'))
+                   OR (salary_period IS NOT NULL AND lower(trim(salary_period)) IN ('annual','annually','yearly','hourly','monthly','bi-weekly','semi-monthly'))
+            """)
+        conn.commit()
     report["scanned"] = scanned
     report["gains"] = dict(changed)
     return report

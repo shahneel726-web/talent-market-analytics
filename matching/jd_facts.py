@@ -221,7 +221,9 @@ RE_CITIZENSHIP_ALTERNATIVE = re.compile(
     r'citizen\w*\s*(?:,|/|\bor\b)[^.!?\n]{0,45}?(?:green\s*card|(?:lawful\s+)?permanent\s+residen\w*|u\.?s\.?\s+persons?|protected\s+individual|national)',
     re.I,
 )
-RE_SPONSOR_GATE = re.compile(r'(?:visa|sponsor|h[ ‐‑–—-]?1[ ‐‑–—-]?b|immigration|citizen|work authoriz|clearance|opt|cpt|green card|permanent residen)', re.I)
+# Every sponsorship/citizenship rule names one of these words; other sentences are skipped cheaply.
+RE_SENTENCE_GATE = re.compile(r'sponsor|visa|immigration|citizen|opt|cpt|green\s*card|perm|' + H1, re.I)
+RE_SPONSOR_GATE = re.compile(r'(?:visa|sponsor|h[ ‐‑–—-]?1[ ‐‑–—-]?b|immigration|citizen|work authoriz|clearance|top[- ]?secret|ts\s*/\s*sci|\bactive\s+secret\b|opt|cpt|green card|permanent residen)', re.I)
 RE_CLEARANCE_NONE = re.compile(r'clearance(?:\s+type|\s+required|\s+requirement)?\s*[:\-]?\s*(?:none|not required|n/a|not applicable|no clearance)', re.I)
 RE_CLEARANCE_LEVELS = [
     ('TS/SCI', re.compile(r'\bTS\s*/\s*SCI\b|\btop[- ]secret\s*/\s*sci\b|\btop[- ]secret\b[^.;\n]{0,30}?\bSCI\b', re.I)),
@@ -231,7 +233,7 @@ RE_CLEARANCE_LEVELS = [
     ('Secret', re.compile(r'\bactive\s+secret\b|\bsecret\s+(?:security\s+)?clearance\b|\bclearance\s*:\s*secret\b', re.I)),
     ('Public Trust', re.compile(r'\bpublic\s+trust\b(?:\s+clearance)?', re.I)),
 ]
-RE_CLEARANCE_WORD = re.compile(r'clearance|public\s+trust', re.I)
+RE_CLEARANCE_WORD = re.compile(r'clearance|public\s+trust|top[- ]?secret|ts\s*/\s*sci|\bactive\s+secret\b', re.I)
 RE_REPORT_GATE = re.compile(r'\b(?:report|under\s+the\s+(?:general\s+|direct\s+)?(?:supervision|direction)|accountable\s+to)', re.I)
 
 
@@ -270,7 +272,9 @@ def sponsorship(text: str) -> dict:
     citizenship_req: bool | None = None
 
     for sentence in sentences:
-        if not sentence or QUESTION.search(sentence) or NON_EMPLOYMENT.search(sentence):
+        if not sentence or not RE_SENTENCE_GATE.search(sentence):
+            continue
+        if QUESTION.search(sentence) or NON_EMPLOYMENT.search(sentence):
             continue
         has_sponsor_or_h1 = bool(re.search(r'sponsor|' + H1, sentence, re.I))
         # EEO statements mention "citizenship" as a protected class; skip unless sponsorship is also stated.
@@ -348,7 +352,7 @@ INDUSTRIES = {
         r'industrial equipment|motion and control'
     ),
     'Technology': (
-        r'software|information technology|saas|cloud computing|cybersecurity|'
+        r'software|information technology|saas|cloud computing|cloud platform|ai cloud|cybersecurity|'
         r'artificial intelligence|data platform|developer tools|it services|it solutions|'
         r'technology(?!-driven|-enabled|-powered|-focused|-based)'
     ),
@@ -358,8 +362,11 @@ INDUSTRIES = {
         r'home care|home health|behavioral health|telehealth|clinic|veterinary|dental|senior living'
     ),
     'Pharmaceuticals & Biotechnology': (
-        r'pharmaceutical|pharmaceuticals|pharma|biotechnology|biotech|biopharma|'
+        r'pharmaceuticals?|biopharmaceuticals?|pharma|biotechnology|biotech|biopharma|'
         r'life sciences?|therapeutics?|genomics?|drug discovery'
+    ),
+    'Environmental Services': (
+        r'environmental services?|waste management|hazardous waste|recycling|remediation|sustainability services?'
     ),
     'Financial Services': (
         r'financial services?|banking|credit union|insurance|insurer|fintech|'
@@ -382,7 +389,7 @@ INDUSTRIES = {
     ),
     'Food & Consumer Goods': (
         r'food and beverage|food & beverage|consumer goods|cpg|fmcg|food manufacturing|'
-        r'specialty food|food|nutrition|beverage|snacks?|bakery|dairy|restaurant|pizza|hospitality|'
+        r'prepared foods?|specialty food|food|nutrition|beverage|spirit brands?|spirits|snacks?|bakery|dairy|restaurant|pizza|hospitality|'
         r'personal care|household products'
     ),
     'Construction & Real Estate': (
@@ -390,9 +397,13 @@ INDUSTRIES = {
         r'homebuilder|civil engineering|general contractor|infrastructure'
     ),
     'Consulting & Professional Services': (
-        r'consulting|professional services|staffing|recruiting|accounting firm|law firm|'
-        r'legal services|management advisory|business advisory|marketing agency|creative agency|'
+        r'consulting|professional services|staffing|recruiting|accounting firm|law firm|attorneys?|'
+        r'legal services|service of process|management advisory|business advisory|marketing agency|creative agency|'
         r'social transformation|pr agency|outsourcing|bpo'
+    ),
+    'Retail & E-commerce': (
+        r'retail(?:ing|er)?|e-commerce|ecommerce|direct[- ]to[- ]consumer|d2c|dtc|auctions?|'
+        r'apparel|fashion|footwear|jewelry|beauty|eyewear|grocery|supermarket|department store'
     ),
     'Education': r'education|higher education|university|college|school|k-12|edtech',
     'Telecommunications': (
@@ -403,9 +414,9 @@ INDUSTRIES = {
 # SQL-safe versions (PostgreSQL POSIX regexes don't support some JS features; all above
 # use basic alternation and negative lookahead supported by both Python and PG >= 12).
 _ORG_NOUN = (
-    r'(?:company|business|firm|provider|organization|organisation|manufacturer|'
-    r'supplier|distributor|retailer|startup|platform|agency|brand|insurer|bank|'
-    r'network|operator|developer|practice|clinic|hospital|group|enterprise|corporation)'
+    r'(?:compan(?:y|ies)|business(?:es)?|firms?|providers?|organi[sz]ations?|manufacturers?|'
+    r'suppliers?|distributors?|retailers?|startups?|platforms?|agenc(?:y|ies)|brands?|insurers?|banks?|'
+    r'networks?|operators?|developers?|practices?|clinics?|hospitals?|groups?|enterprises?|corporations?)'
 )
 _DESC_GAP = r'(?:[^.\n;!?]{0,75}\s+)?'
 _PROV_GAP = r'(?:[^.\n;!?]{0,35}\s+)?'
@@ -435,14 +446,23 @@ _INDUSTRY_LABEL_RE = re.compile(r'(?:^|\n|\s)(?:industry|sector)\s*:\s*([^\n.;|]
 def industry_pattern(terms: str) -> str:
     return (
         r'(?:(?:industry|sector)\s*:\s*(' + terms + r')(?:$|[^a-z])|'
-        r'(?:we\s+are|is)\s+(?:a|an|the)\s+' + _DESC_GAP + r'(' + terms + r')\s+(?:[a-z&/-]+\s+){0,2}' + _ORG_NOUN + r'|'
+        r'(?:we\s+are|is)\s+(?:one\s+of\s+)?(?:a|an|the)\s+' + _DESC_GAP + r'(' + terms + r')\s+(?:[a-z&/-]+\s+){0,2}' + _ORG_NOUN + r'|'
+        r'(?:well-established\s+|leading\s+|major\s+)?force\s+in\s+the\s+(' + terms + r')|'
         r'(?:global\s+|world\s+|industry\s+|market\s+|leading\s+|premier\s+|national\s+)?'
-        r'(?:leader|provider|manufacturer|distributor|supplier|retailer|innovator)\s+'
+        r'(?:leader|provider|manufacturer|distributor|supplier|retailer|innovator)'
+        r'(?:,\s*[a-z]+(?:,?\s+and\s+[a-z]+)?)?\s+'
         r'(?:in|of|for)\s+(?:the\s+)?' + _PROV_GAP + r'(' + terms + r')(?:$|[^a-z]))'
     )
 
 
 _COMPILED_INDUSTRY = {label: re.compile(industry_pattern(terms), re.I) for label, terms in INDUSTRIES.items()}
+_INDUSTRY_TERMS = {label: re.compile(terms, re.I) for label, terms in INDUSTRIES.items()}
+_ANY_INDUSTRY_TERM = re.compile('|'.join(f'(?:{terms})' for terms in INDUSTRIES.values()), re.I)
+# Every industry_pattern() branch needs one of these phrases ("Industry:", "is a", "leader in", "force in the").
+_INDUSTRY_ANCHOR = re.compile(
+    r'(?:industry|sector)\s*:|(?:we\s+are|is)\s+(?:one\s+of\s+)?(?:a|an|the)\s|force\s+in\s+the\s|'
+    r'(?:leader|provider|manufacturer|distributor|supplier|retailer|innovator)'
+    r'(?:,\s*[a-z]+(?:,?\s+and\s+[a-z]+)?)?\s+(?:in|of|for)\s', re.I)
 _COMPILED_STRUCTURED = {label: re.compile(r'^(?:' + terms + r'|' + re.escape(label) + r')$', re.I) for label, terms in INDUSTRIES.items()}
 
 
@@ -468,6 +488,8 @@ def industry(text: str, structured: str | None = None) -> tuple[str | None, str 
     for sentence in split_sentences(cleaned)[:40]:
         if len(sentence) > 450:
             sentence = sentence[:450]
+        if not _INDUSTRY_ANCHOR.search(sentence) or not _ANY_INDUSTRY_TERM.search(sentence):
+            continue
         if _NON_IND_CONTEXT.search(sentence):
             # Allow "We are a ... company looking for a ..." by trimming at "looking for" / "seeking".
             if re.match(r'^(?:about\s+[\w .&-]{1,40}\s+)?(?:[A-Z0-9][\w .&,\'-]{0,40}\s+is\s+(?:a|an)|we\s+are\s+(?:a|an))', sentence, re.I):
@@ -477,6 +499,8 @@ def industry(text: str, structured: str | None = None) -> tuple[str | None, str 
             else:
                 continue
         for label, pat in _COMPILED_INDUSTRY.items():
+            if not _INDUSTRY_TERMS[label].search(sentence):
+                continue
             m = pat.search(sentence)
             if m and label not in hits and _industry_match_ok(sentence, m):
                 hits[label] = m.group(0).strip()[:200]
@@ -593,6 +617,11 @@ _CLAUSE_BREAK = re.compile(
     r'(?:and\s+)?in\s+accordance\b|'
     r'on\s+the\s+(?:role|team)\b|'
     r'with\s+(?:responsibility|direct|dotted)\b|'
+    r'direct\s+reports?\s*:|'
+    r'related\s+to\b|'
+    r'any\s+contravention\b|'
+    r'overview\b|'
+    r',\s*this\b|'
     r'for\s+(?:daily|the\s+successful|all|managing|leading|overseeing|driving|executing|delivering)\b'
     r')',
     re.I,
@@ -605,7 +634,8 @@ _MANAGER_TITLE = re.compile(
 )
 _REPORT_FALSE_OBJECT = re.compile(
     r'\b(?:you|your|customers?|clients?|regulators?|satisfy|support|drive|prioritize|keep|trade\s+team)\b|'
-    r'\b(?:corporate|main|local|head)\s+office\b|\boffice\s+in\b|\boffice\s+at\b',
+    r'\b(?:corporate|main|local|head)\s+office\b|\boffice\s+in\b|\boffice\s+at\b|'
+    r'\bspecific\s+location\b|\btimes\s+a\s+week\b|\bdictated\s+by\b|\bduty\s+station\b|\bassigned\s+location\b',
     re.I,
 )
 
@@ -615,14 +645,25 @@ def reporting_line(text: str) -> tuple[str | None, str | None]:
         return None, None
     masked = mask_abbreviations(plain_text(text))
     found = []
+    labeled_found = []
     for match in _REPORT.finditer(masked):
         raw_obj = match.group(1)
+        is_label = bool(re.match(r'^reports?\s+to\s*:', match.group(0), re.I))
         # Skip "reporting tools", "experience reporting to ...", "previous role reporting to ..."
         if re.match(r'^(?:tools?|systems?|dashboards?|software|metrics?|analytics?|requirements?|line)\b', raw_obj, re.I):
             continue
         before = masked[max(0, match.start() - 75):match.start()]
         if re.search(r'(?:experience|previously|previous\s+role|must\s+have|years?\s+(?:of\s+)?[\w\s]{0,20})\s*[^.!?\n]*$', before, re.I):
             continue
+        # Skip references to *other* roles reporting to a manager (e.g. "A, B, and C report directly to X"
+        # or "coordinate with ..., and specialists reporting to X").
+        clause_before = re.split(r'[.!?\n;]', masked[max(0, match.start() - 200):match.start()])[-1]
+        if re.match(r'^report\s+(?:(?:directly|indirectly|functionally|administratively)\s+)?(?:to|into)\b', match.group(0), re.I):
+            if clause_before.strip(' -*•\t') and not re.search(r'\b(?:will|shall|would|must|may|might|can|should|typically|generally|normally|usually|you|who|direct|roles?|positions?|incumbents?|both|all)\b\s*(?:[\w-]+\s+){0,2}$', clause_before, re.I):
+                continue
+        if re.match(r'^reporting\s+(?:(?:directly|indirectly|functionally|administratively)\s+)?(?:to|into)\b', match.group(0), re.I):
+            if re.search(r'\b(?:coordinate|collaborate|work|partner|interface|liaise)\s+with\b|\balongside\b', clause_before, re.I) and not re.search(r'\b(?:you|this\s+role|the\s+position|incumbent)\s*$', clause_before, re.I):
+                continue
         # Cut off unpunctuated section headings first, then clause continuations.
         title = _HEADING_BREAK.split(raw_obj, maxsplit=1)[0]
         title = _CLAUSE_BREAK.split(title, maxsplit=1)[0]
@@ -634,13 +675,18 @@ def reporting_line(text: str) -> tuple[str | None, str | None]:
         # "accomplished Aftersales Manager", "licensed Physical Therapist": keep the title itself.
         title = re.sub(r'^(?:[a-z][a-z-]+\s+){1,2}(?=[A-Z])', '', title)
         title = unmask_abbreviations(title).strip(' ,:–—-')
-        if not title or len(title) > 100 or len(title) < 2:
+        title = re.sub(r'\s+(?:or|and|to|of|the|in|for|a|an)$', '', title, flags=re.I).strip(' ,:–—-')
+        if not title or len(title) > 80 or len(title) < 2:
             continue
         if _MANAGER_TITLE.search(title) and not _REPORT_FALSE_OBJECT.search(title):
             ev = unmask_abbreviations(match.group(0)).strip()[:200]
             found.append((title, ev))
-    unique = {title.casefold() for title, _ in found}
-    return found[0] if len(unique) == 1 else (None, None)
+            if is_label:
+                labeled_found.append((title, ev))
+    # Prefer explicit "Reports To:" field label over prose mentions when present.
+    pool = labeled_found if len({t.casefold() for t, _ in labeled_found}) == 1 else found
+    unique = {title.casefold() for title, _ in pool}
+    return pool[0] if len(unique) == 1 else (None, None)
 
 
 def extract_jd_facts(
