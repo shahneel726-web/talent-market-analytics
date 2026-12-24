@@ -659,7 +659,10 @@ def reporting_line(text: str) -> tuple[str | None, str | None]:
         # or "coordinate with ..., and specialists reporting to X").
         clause_before = re.split(r'[.!?\n;]', masked[max(0, match.start() - 200):match.start()])[-1]
         if re.match(r'^report\s+(?:(?:directly|indirectly|functionally|administratively)\s+)?(?:to|into)\b', match.group(0), re.I):
-            if clause_before.strip(' -*•\t') and not re.search(r'\b(?:will|shall|would|must|may|might|can|should|typically|generally|normally|usually|you|who|direct|roles?|positions?|incumbents?|both|all)\b\s*(?:[\w-]+\s+){0,2}$', clause_before, re.I):
+            if clause_before.strip(' -*•\t') and not re.search(
+                r"(?:\b(?:will|shall|would|must|may|might|can|should|typically|generally|normally|usually|you|who|direct|roles?|positions?|incumbents?|both|all)\b\s*(?:[\w-]+\s+){0,2}|(?:\band|['’]ll)\s+)$",
+                clause_before, re.I,
+            ):
                 continue
         if re.match(r'^reporting\s+(?:(?:directly|indirectly|functionally|administratively)\s+)?(?:to|into)\b', match.group(0), re.I):
             if re.search(r'\b(?:coordinate|collaborate|work|partner|interface|liaise)\s+with\b|\balongside\b', clause_before, re.I) and not re.search(r'\b(?:you|this\s+role|the\s+position|incumbent)\s*$', clause_before, re.I):

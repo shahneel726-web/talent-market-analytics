@@ -41,6 +41,16 @@ class TestExtractionV11(unittest.TestCase):
         })
         self.assertIn("Master's Degree", enr.get("education") or "")
 
+        for text, expected in (
+            ("BS in Engineering or Technical field.", "Bachelor's Degree"),
+            ("BS/BA in Supply Chain, Business or related field.", "Bachelor's Degree"),
+            ("BA/BS plus 5-7 years professional experience.", "Bachelor's Degree"),
+            ("MS in Computer Science or related field.", "Master's Degree"),
+        ):
+            with self.subTest(text=text):
+                e = enrich_record({"title": "Engineer", "company": "Acme", "location": "US", "description": text})
+                self.assertIn(expected, e.get("education") or "")
+
     def test_salary_inline_range_biweekly_typo_k_and_3dec(self):
         # Inline /hr on first number
         enr = enrich_record({"title": "Tech", "company": "ES", "location": "Hubbard, TX",
@@ -201,6 +211,8 @@ class TestExtractionV11(unittest.TestCase):
         self.assertIsNone(extract_jd_facts(text).reports_to)
         self.assertEqual(extract_jd_facts("This role will report directly to the VP of Engineering.").reports_to, "VP of Engineering")
         self.assertEqual(extract_jd_facts("You report to the General Manager.").reports_to, "General Manager")
+        self.assertEqual(extract_jd_facts("You will own assessments, and report directly to our Chief Strategy Officer.").reports_to, "Chief Strategy Officer")
+        self.assertEqual(extract_jd_facts("You\u2019ll report to our Procurement Manager.").reports_to, "Procurement Manager")
 
     def test_colonless_inline_stops_at_who_you_are_and_what_we_offer(self):
         text = (

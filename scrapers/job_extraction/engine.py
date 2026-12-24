@@ -1129,8 +1129,8 @@ _EDU_DEGREE_PATTERNS = [
     # Case-sensitive degree abbreviations: require dotted forms for 2-letter codes so "MS Office", "MS Excel",
     # state "MS", "MA", "ME", "BA", "BE" never become degrees. Bare BS/MS allowed only with explicit degree context.
     (re.compile(r"\b(?:Ph\.?D\.?)\b"), "PhD"),
-    (re.compile(r"\b(?:M\.S\.|M\.Sc\.|M\.Tech\.|MBA|M\.E\.|M\.A\.)\b|\bMS\s+(?:degree|in\s+[A-Z]|or\s+(?:Ph\.?D|higher))\b"), "Master's Degree"),
-    (re.compile(r"\b(?:B\.S\.|B\.Sc\.|B\.Tech\.|B\.E\.|B\.A\.)\b|\bBS\s+(?:degree|in\s+[A-Z]|/\s*BA|or\s+(?:MS|higher|equivalent))\b"), "Bachelor's Degree"),
+    (re.compile(r"\b(?:M\.S\.|M\.Sc\.|M\.Tech\.|MBA|M\.E\.|M\.A\.)\b|\bMS\s+(?:degree|in\s+[A-Z][a-z]+|or\s+(?:Ph\.?D|higher))\b|\bMS\s*/\s*MA\b|\bMA\s*/\s*MS\b"), "Master's Degree"),
+    (re.compile(r"\b(?:B\.S\.|B\.Sc\.|B\.Tech\.|B\.E\.|B\.A\.)\b|\bBS\s+(?:degree|in\s+[A-Z][a-z]+|or\s+(?:MS|higher|equivalent))\b|\bBS\s*/\s*BA\b|\bBA\s*/\s*BS\b|\bBA\s+in\s+[A-Z][a-z]+\b"), "Bachelor's Degree"),
     (re.compile(r"\b(?:A\.S\.|A\.A\.)\b"), "Associate's Degree"),
     (re.compile(r"\b(?:University|College)\s+Degree\b", re.I), "College Degree"),
     (re.compile(r"\bDegree\s+in\s+(?:Computer Science|Data Science|Engineering|Chemical Engineering|Mathematics|Statistics|Physics|Science|Chemistry|Biology|STEM|Business|Finance|Accounting|Economics|Supply Chain|Logistics|Operations|Veterinary|Nursing|Radiologic|Human Resources|Marketing|Law|Information Technology)\b", re.I), "College Degree"),
