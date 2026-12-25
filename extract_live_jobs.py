@@ -264,6 +264,34 @@ def parse_to_iso(val: Any) -> str:
             except Exception:
                 pass
 
+        # RFC 2822 / HTTP-date / RSS pubDate (e.g. "Tue, 13 Oct 2026 10:00:00 +0000")
+        if "," in s or re.search(r"\b[A-Za-z]{3}\s+\d{4}\b", s):
+            try:
+                dt = email.utils.parsedate_to_datetime(s)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc).isoformat()
+            except Exception:
+                pass
+
+        # Common English human dates (e.g. ApplicantPro / isolved Hire "Aug 04, 2026" or "04-Aug-2026")
+        if re.fullmatch(r"[A-Za-z]{3,9}\.?\s+\d{1,2},?\s+\d{4}", s):
+            s_norm = s.replace(".", "").replace(",", "")
+            for fmt in ("%b %d %Y", "%B %d %Y"):
+                try:
+                    dt = datetime.strptime(s_norm, fmt).replace(tzinfo=timezone.utc)
+                    return dt.isoformat()
+                except ValueError:
+                    continue
+        if re.fullmatch(r"\d{1,2}[-\s][A-Za-z]{3,9}\.?[-\s]\d{4}", s):
+            s_norm = re.sub(r"[-\s]+", " ", s.replace(".", "")).strip()
+            for fmt in ("%d %b %Y", "%d %B %Y"):
+                try:
+                    dt = datetime.strptime(s_norm, fmt).replace(tzinfo=timezone.utc)
+                    return dt.isoformat()
+                except ValueError:
+                    continue
+
         # Relative dates (e.g. Workday "Posted Today", "Posted Yesterday", "Posted 3 Days Ago")
         # Open-ended buckets like "Posted 30+ Days Ago" carry no exact date — return "".
         low = s.lower()
@@ -731,8 +759,16 @@ class AsyncHTTPClient:
                         rh = {k.lower(): v for k, v in resp.headers.items()}
                         if method.upper() == "HEAD":
                             return resp.status, "", rh
-                        raw = await resp.content.read(max_bytes)
-                        return resp.status, raw.decode("utf-8", errors="replace"), rh
+                        chunks: List[bytes] = []
+                        total = 0
+                        async for chunk in resp.content.iter_chunked(65536):
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            total += len(chunk)
+                            if total >= max_bytes:
+                                break
+                        return resp.status, b"".join(chunks)[:max_bytes].decode("utf-8", errors="replace"), rh
                 except (asyncio.TimeoutError, aiohttp.ClientError):
                     return 0, "", {}
                 except Exception:
@@ -6356,6 +6392,18 @@ PLATFORM_HANDLERS = {
     "sapsuccessfactors": extract_successfactors,
 }
 
+# Modular ATS adapters (Wave 0 + Wave 1: 14 additional platforms)
+try:
+    from scrapers.ats_adapters import (
+        ADAPTER_HANDLERS as _ADAPTER_HANDLERS,
+        SINGLE_SOURCE_PLATFORMS as _SINGLE_SOURCE_PLATFORMS,
+        URL_ROUTED_PLATFORMS as _URL_ROUTED_PLATFORMS,
+    )
+    PLATFORM_HANDLERS.update(_ADAPTER_HANDLERS)
+except ImportError:
+    _SINGLE_SOURCE_PLATFORMS = frozenset()
+    _URL_ROUTED_PLATFORMS = frozenset()
+
 
 COMMON_TECH_SKILLS = [
     (re.compile(r"\bpython\b", re.I), "Python"),
@@ -6566,6 +6614,25 @@ async def fetch_jd_content_on_demand(
                     desc = str((data.get("data") or {}).get("jobDescription") or "")
                     if len(desc) > 50:
                         return html.unescape(desc), meta
+
+        if platform in ("applicantpro", "isolved_hire") or "applicantpro.com/jobs/" in url or "isolvedhire.com/jobs/" in url:
+            m_ap = re.search(r"(https?://[^/]+)/jobs/(\d+)", url, re.I)
+            if m_ap:
+                ap_origin, ap_jid = m_ap.group(1), m_ap.group(2)
+                p_st, p_html, _ = await http.request_raw("GET", f"{ap_origin}/jobs/", headers={"Accept": "text/html"})
+                m_dom = re.search(r"\bdomainId\s*:\s*([0-9]+)", p_html or "") if p_st == 200 else None
+                if m_dom:
+                    d_url = f"{ap_origin}/core/jobs/{m_dom.group(1)}/{ap_jid}/job-details"
+                    d_st, d_data = await http.get_json(d_url, max_retries=1)
+                    if d_st == 200 and isinstance(d_data, dict) and d_data.get("success") is True:
+                        dd = d_data.get("data") if isinstance(d_data.get("data"), dict) else {}
+                        if dd.get("startDateRef"):
+                            ts = parse_to_iso(dd["startDateRef"])
+                            if ts:
+                                meta["posted_at"] = ts
+                        desc = str(dd.get("advertisingDescriptionHtml") or dd.get("description") or dd.get("advertisingDescription") or "").strip()
+                        if len(desc) > 50:
+                            return html.unescape(desc)[:25_000], meta
 
         if "bamboohr.com/careers/" in url:
             m_b = re.search(r"https?://([^./]+)\.bamboohr\.com/careers/(\d+)", url)
@@ -6872,58 +6939,52 @@ async def fetch_jd_content_on_demand(
                 except Exception:
                     pass
 
-        for m in re.finditer(r"<script[^>]*>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE):
-            s_body = m.group(1).strip()
-            if "JobPosting" in s_body and ("@context" in s_body or "schema.org" in s_body):
-                try:
-                    data = json.loads(s_body)
-                    if isinstance(data, list):
-                        data = data[0]
-                    if isinstance(data, dict):
-                        if "@graph" in data and isinstance(data["@graph"], list):
-                            for node in data["@graph"]:
-                                if isinstance(node, dict) and node.get("@type") == "JobPosting":
-                                    data = node
-                                    break
-                        if data.get("@type") == "JobPosting":
-                            desc = data.get("description") or ""
-                            raw_dp = str(data.get("datePosted") or "").strip()
-                            ts = parse_to_iso(re.sub(r"\.\d+$", "", raw_dp)) if raw_dp else ""
-                            if ts:
-                                meta["posted_at"] = ts
-                            if data.get("employmentType"):
-                                emp_v = data["employmentType"]
-                                meta["employment_type"] = str(emp_v[0] if isinstance(emp_v, list) and emp_v else emp_v)
-                            jlt = data.get("jobLocationType")
-                            jlt_list = jlt if isinstance(jlt, list) else ([jlt] if jlt else [])
-                            if any(isinstance(x, str) and x.strip().upper() == "TELECOMMUTE" for x in jlt_list):
-                                meta["work_mode"] = "remote"
-                            jloc = data.get("jobLocation")
-                            cands = jloc if isinstance(jloc, list) else [jloc]
-                            for c in cands:
-                                addr = c.get("address") if isinstance(c, dict) and isinstance(c.get("address"), dict) else None
-                                if addr:
-                                    lparts = []
-                                    for k in ("addressLocality", "addressRegion", "addressCountry"):
-                                        lv = addr.get(k)
-                                        if isinstance(lv, dict):
-                                            lv = lv.get("name")
-                                        if isinstance(lv, str) and lv.strip():
-                                            lparts.append(lv.strip())
-                                    if lparts:
-                                        meta["location"] = ", ".join(lparts)
-                                        break
-                            pay = _jsonld_base_salary(data.get("baseSalary"))
-                            if pay:
-                                meta["salary_min"], meta["salary_max"] = pay["min"], pay["max"]
-                                if pay["currency"]:
-                                    meta["salary_currency"] = pay["currency"]
-                                if pay["period"]:
-                                    meta["salary_period"] = pay["period"]
-                            if len(desc) > 50:
-                                return html.unescape(desc), meta
-                except Exception:
-                    pass
+        if platform == "personio" or ".jobs.personio." in url:
+            if HAS_BS4:
+                soup_p = BeautifulSoup(html_text[:160000], "html.parser")
+                blk = soup_p.find(class_=re.compile(r"page_jobDescription", re.I))
+                if blk is not None:
+                    p_body = blk.get_text(separator="\n", strip=True)
+                    if len(p_body) > 50:
+                        return html.unescape(p_body)[:25_000], meta
+
+        for data in extract_jsonld_job_postings(html_text):
+            desc = data.get("description") or ""
+            raw_dp = str(data.get("datePosted") or "").strip()
+            ts = parse_to_iso(re.sub(r"\.\d+$", "", raw_dp)) if raw_dp else ""
+            if ts:
+                meta["posted_at"] = ts
+            if data.get("employmentType"):
+                emp_v = data["employmentType"]
+                meta["employment_type"] = str(emp_v[0] if isinstance(emp_v, list) and emp_v else emp_v)
+            jlt = data.get("jobLocationType")
+            jlt_list = jlt if isinstance(jlt, list) else ([jlt] if jlt else [])
+            if any(isinstance(x, str) and x.strip().upper() == "TELECOMMUTE" for x in jlt_list):
+                meta["work_mode"] = "remote"
+            jloc = data.get("jobLocation")
+            cands = jloc if isinstance(jloc, list) else [jloc]
+            for c in cands:
+                addr = c.get("address") if isinstance(c, dict) and isinstance(c.get("address"), dict) else None
+                if addr:
+                    lparts = []
+                    for k in ("addressLocality", "addressRegion", "addressCountry"):
+                        lv = addr.get(k)
+                        if isinstance(lv, dict):
+                            lv = lv.get("name")
+                        if isinstance(lv, str) and lv.strip():
+                            lparts.append(lv.strip())
+                    if lparts:
+                        meta["location"] = ", ".join(lparts)
+                        break
+            pay = _jsonld_base_salary(data.get("baseSalary"))
+            if pay:
+                meta["salary_min"], meta["salary_max"] = pay["min"], pay["max"]
+                if pay["currency"]:
+                    meta["salary_currency"] = pay["currency"]
+                if pay["period"]:
+                    meta["salary_period"] = pay["period"]
+            if len(desc) > 50:
+                return html.unescape(desc), meta
 
         if HAS_BS4:
             soup = BeautifulSoup(html_text[:160000], "html.parser")
@@ -7474,6 +7535,8 @@ def load_companies(input_path: str, default_platform: str) -> List[Tuple[str, st
                     slug = board_url
                 if ats in ("adp", "ukg", "dayforce", "icims", "successfactors", "sapsuccessfactor", "sapsuccessfactors", "taleo", "oracletaleo", "cornerstone", "oracle", "oraclecloud", "eightfold", "phenom") and board_url:
                     slug = board_url
+                elif ats in _URL_ROUTED_PLATFORMS and board_url:
+                    slug = board_url
                 elif ats == "lever" and board_url and "eu.lever.co" in board_url.lower():
                     slug = board_url
                 elif ats == "recruitee" and board_url:
@@ -7591,7 +7654,8 @@ async def run_extractor(
                 status_code, comp_jobs = 0, []
                 if handler:
                     try:
-                        res = await asyncio.wait_for(handler(http, slug, fetch_content), timeout=16.0)
+                        board_timeout = 120.0 if platform in _SINGLE_SOURCE_PLATFORMS else 16.0
+                        res = await asyncio.wait_for(handler(http, slug, fetch_content), timeout=board_timeout)
                         if isinstance(res, tuple):
                             status_code, comp_jobs = res
                         elif isinstance(res, list):

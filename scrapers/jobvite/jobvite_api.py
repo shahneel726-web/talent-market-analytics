@@ -200,28 +200,51 @@ class DirectJobviteScraper:
                 apply_match = re.search(r'<a[^>]+href=["\']([^"\']+/apply[^"\']*)["\']', html_body, re.IGNORECASE)
                 apply_url = f"https://jobs.jobvite.com{apply_match.group(1)}" if apply_match and apply_match.group(1).startswith('/') else (apply_match.group(1) if apply_match else url)
 
-                # Extract location + datePosted from JSON-LD
+                # Extract location + datePosted from JSON-LD (jd-v13 robust parser)
                 job_location = ""
                 date_posted = None
                 ld_data = {}
-                jsonld = re.search(r'<script[^>]*type=["\'](application/ld\+json)["\'][^>]*>(.*?)</script>', html_body, re.DOTALL | re.IGNORECASE)
-                if jsonld:
-                    try:
-                        ld_data = json.loads(jsonld.group(2))
-                        date_posted = ld_data.get('datePosted')  # e.g. "2026-07-30"
-                        if 'jobLocation' in ld_data:
-                            loc_data = ld_data['jobLocation']
-                            if isinstance(loc_data, list) and len(loc_data) > 0:
-                                loc_data = loc_data[0]
-                            if isinstance(loc_data, dict) and 'address' in loc_data:
-                                addr = loc_data['address']
-                                parts = []
-                                if addr.get('addressLocality'): parts.append(addr['addressLocality'])
-                                if addr.get('addressRegion'): parts.append(addr['addressRegion'])
-                                if addr.get('addressCountry'): parts.append(addr['addressCountry'])
-                                job_location = ", ".join(parts)
-                    except:
-                        pass
+                for raw_ld in re.findall(
+                    r"""<script\b[^>]*\stype\s*=\s*["']application/ld(?:\+|&#x2B;|&#43;|&plus;)json["'][^>]*>(.*?)</script\s*>""",
+                    html_body,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    parsed_ld = None
+                    for cand_ld in (raw_ld.strip(), html_lib.unescape(raw_ld.strip())):
+                        try:
+                            parsed_ld = json.loads(cand_ld, strict=False)
+                            break
+                        except ValueError:
+                            continue
+                    if parsed_ld is None:
+                        continue
+                    pending_ld = list(parsed_ld) if isinstance(parsed_ld, list) else [parsed_ld]
+                    while pending_ld:
+                        item_ld = pending_ld.pop(0)
+                        if not isinstance(item_ld, dict):
+                            continue
+                        t_ld = item_ld.get("@type")
+                        ts_ld = t_ld if isinstance(t_ld, list) else [t_ld]
+                        if any(isinstance(k, str) and k.lower() == "jobposting" for k in ts_ld):
+                            ld_data = item_ld
+                            break
+                        if isinstance(item_ld.get("@graph"), list):
+                            pending_ld.extend(item_ld["@graph"])
+                    if ld_data:
+                        break
+                if ld_data:
+                    date_posted = ld_data.get('datePosted')  # e.g. "2026-07-30"
+                    if 'jobLocation' in ld_data:
+                        loc_data = ld_data['jobLocation']
+                        if isinstance(loc_data, list) and len(loc_data) > 0:
+                            loc_data = loc_data[0]
+                        if isinstance(loc_data, dict) and 'address' in loc_data:
+                            addr = loc_data['address']
+                            parts = []
+                            if addr.get('addressLocality'): parts.append(addr['addressLocality'])
+                            if addr.get('addressRegion'): parts.append(addr['addressRegion'])
+                            if addr.get('addressCountry'): parts.append(addr['addressCountry'])
+                            job_location = ", ".join(parts)
                 if not job_location:
                     job_location = job_meta
 

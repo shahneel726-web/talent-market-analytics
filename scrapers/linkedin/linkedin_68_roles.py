@@ -536,30 +536,46 @@ def _json_ld_salary(posting: dict[str, Any]) -> dict[str, Any]:
     base = posting.get("baseSalary")
     if not isinstance(base, dict):
         return {}
-    value = base.get("value")
-    value = value if isinstance(value, dict) else {}
-    low = value.get("minValue")
-    high = value.get("maxValue")
-    if low is None and high is None and isinstance(value.get("value"), (int, float)):
-        low = high = value["value"]
-    for name, amount in (("low", low), ("high", high)):
-        if isinstance(amount, str):
-            try:
-                parsed = float(amount.replace(",", "").strip())
-                if name == "low":
-                    low = parsed
-                else:
-                    high = parsed
-            except ValueError:
-                pass
+    inner = base.get("value")
+    holder = base
+    unit_raw = base.get("unitText")
+    if isinstance(inner, dict):
+        unit_raw = inner.get("unitText") or unit_raw
+        if any(inner.get(k) is not None for k in ("minValue", "maxValue", "value")):
+            holder = inner
+    elif inner is not None:
+        holder = {"value": inner}
+
+    def _num(v: Any) -> float | int | None:
+        if isinstance(v, bool) or v is None:
+            return None
+        if isinstance(v, str):
+            t = v.strip()
+            if not re.fullmatch(r"\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?", t):
+                return None
+            v = t.replace(",", "")
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        if f != f or f in (float("inf"), float("-inf")):
+            return None
+        return int(f) if f.is_integer() else f
+
+    low, high = _num(holder.get("minValue")), _num(holder.get("maxValue"))
+    if low is None and high is None:
+        low = high = _num(holder.get("value"))
     if low is None and high is None:
         return {}
-    currency = base.get("currency") or value.get("currency")
-    unit = str(value.get("unitText") or "").lower()
+    if (low is not None and low <= 0) or (high is not None and high <= 0) or (low is not None and high is not None and low > high):
+        return {}
+    raw_cur = base.get("currency") or (inner.get("currency") if isinstance(inner, dict) else None)
+    currency = raw_cur.strip().upper() if isinstance(raw_cur, str) and re.fullmatch(r"\s*[A-Za-z]{3}\s*", raw_cur) else None
+    unit = str(unit_raw or "").lower()
     period = {
         "hour": "hour", "hourly": "hour", "day": "day", "daily": "day",
         "week": "week", "weekly": "week", "month": "month", "monthly": "month",
-        "year": "year", "yearly": "year", "annual": "year",
+        "year": "year", "yearly": "year", "annual": "year", "annually": "year",
     }.get(unit)
     result = {
         "salary_min": low,
@@ -590,13 +606,19 @@ def _parse_linkedin_detail_html(page_html: str) -> dict[str, Any]:
     posting: dict[str, Any] = {}
 
     for match in re.finditer(
-        r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        r"""<script\b[^>]*\stype\s*=\s*["']application/ld(?:\+|&#x2B;|&#43;|&plus;)json["'][^>]*>(.*?)</script\s*>""",
         page_html,
         re.DOTALL | re.IGNORECASE,
     ):
-        try:
-            payload = json.loads(html_lib.unescape(match.group(1)).strip())
-        except (json.JSONDecodeError, TypeError):
+        raw_ld = match.group(1).strip()
+        payload = None
+        for cand in (raw_ld, html_lib.unescape(raw_ld)):
+            try:
+                payload = json.loads(cand, strict=False)
+                break
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+        if payload is None:
             continue
         posting = next(_job_postings(payload), {})
         if posting:

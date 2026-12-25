@@ -37,6 +37,20 @@ on:
           - ukg
           - successfactors
           - sapsuccessfactor
+          - join
+          - personio
+          - teamtailor
+          - hireology
+          - isolved_hire
+          - applicantpro
+          - paycor
+          - neogov
+          - clearcompany
+          - comeet
+          - recruiterflow
+          - jibe
+          - jobscore
+          - crelate
       company_source:
         description: '📁 Companies Dataset Preset'
         required: true
@@ -57,6 +71,20 @@ on:
           - 'exports/us_recruitee_companies.csv'
           - 'exports/us_breezy_companies.csv'
           - 'exports/us_pinpoint_companies.csv'
+          - 'exports/us_join_companies.csv'
+          - 'exports/us_personio_companies.csv'
+          - 'exports/us_teamtailor_companies.csv'
+          - 'exports/us_hireology_companies.csv'
+          - 'exports/us_isolved_hire_companies.csv'
+          - 'exports/us_applicantpro_companies.csv'
+          - 'exports/us_paycor_companies.csv'
+          - 'exports/us_neogov_companies.csv'
+          - 'exports/us_clearcompany_companies.csv'
+          - 'exports/us_comeet_companies.csv'
+          - 'exports/us_recruiterflow_companies.csv'
+          - 'exports/us_jibe_companies.csv'
+          - 'exports/us_jobscore_companies.csv'
+          - 'exports/us_crelate_companies.csv'
           - 'custom'
       custom_input_path:
         description: '📝 Custom File Path (used only if "company_source" is custom)'

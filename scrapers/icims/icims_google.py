@@ -122,18 +122,30 @@ def extract_job_title(body_html: str) -> str:
                 return title
 
     for script in re.findall(
-        r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        r"""<script\b[^>]*\stype\s*=\s*["']application/ld(?:\+|&#x2B;|&#43;|&plus;)json["'][^>]*>(.*?)</script\s*>""",
         body_html,
         re.DOTALL | re.IGNORECASE,
     ):
-        try:
-            data = json.loads(html_lib.unescape(script))
-            records = data if isinstance(data, list) else [data]
-            for record in records:
-                if isinstance(record, dict) and record.get("@type") == "JobPosting" and record.get("title"):
-                    return clean_html_text(str(record["title"]))
-        except (json.JSONDecodeError, TypeError):
+        data = None
+        for cand in (script.strip(), html_lib.unescape(script.strip())):
+            try:
+                data = json.loads(cand, strict=False)
+                break
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+        if data is None:
             continue
+        pending = list(data) if isinstance(data, list) else [data]
+        while pending:
+            record = pending.pop(0)
+            if not isinstance(record, dict):
+                continue
+            kind = record.get("@type")
+            kinds = kind if isinstance(kind, list) else [kind]
+            if any(isinstance(k, str) and k.lower() == "jobposting" for k in kinds) and record.get("title"):
+                return clean_html_text(str(record["title"]))
+            if isinstance(record.get("@graph"), list):
+                pending.extend(record["@graph"])
 
     title_tag = re.search(r'<title[^>]*>(.*?)</title>', body_html, re.DOTALL | re.IGNORECASE)
     if title_tag:
@@ -252,23 +264,36 @@ class StealthICIMSScraper:
         # Extract actual posting date from JSON-LD or text
         created_at = now
         for script in re.findall(
-            r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+            r"""<script\b[^>]*\stype\s*=\s*["']application/ld(?:\+|&#x2B;|&#43;|&plus;)json["'][^>]*>(.*?)</script\s*>""",
             job_body,
             re.DOTALL | re.IGNORECASE,
         ):
-            try:
-                data = json.loads(html_lib.unescape(script))
-                records = data if isinstance(data, list) else [data]
-                for record in records:
-                    if isinstance(record, dict) and record.get("@type") == "JobPosting" and record.get("datePosted"):
-                        dp = str(record["datePosted"]).strip()
-                        if len(dp) == 10:  # YYYY-MM-DD
-                            created_at = f"{dp}T00:00:00+00:00"
-                        else:
-                            created_at = dp
-                        break
-            except (json.JSONDecodeError, TypeError):
+            data = None
+            for cand in (script.strip(), html_lib.unescape(script.strip())):
+                try:
+                    data = json.loads(cand, strict=False)
+                    break
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    continue
+            if data is None:
                 continue
+            pending = list(data) if isinstance(data, list) else [data]
+            found_dp = False
+            while pending:
+                record = pending.pop(0)
+                if not isinstance(record, dict):
+                    continue
+                kind = record.get("@type")
+                kinds = kind if isinstance(kind, list) else [kind]
+                if any(isinstance(k, str) and k.lower() == "jobposting" for k in kinds) and record.get("datePosted"):
+                    dp = str(record["datePosted"]).strip()
+                    created_at = f"{dp}T00:00:00+00:00" if len(dp) == 10 else dp
+                    found_dp = True
+                    break
+                if isinstance(record.get("@graph"), list):
+                    pending.extend(record["@graph"])
+            if found_dp:
+                break
                 
         if created_at == now:
             from datetime import timedelta

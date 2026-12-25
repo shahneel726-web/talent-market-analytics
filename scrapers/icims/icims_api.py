@@ -166,7 +166,7 @@ _EMPLOYMENT_TYPE_MAP = {
 }
 
 _JSON_LD_RE = re.compile(
-    r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>([\s\S]+?)</script>',
+    r"""<script\b[^>]*\stype\s*=\s*["']application/ld(?:\+|&#x2B;|&#43;|&plus;)json["'][^>]*>([\s\S]+?)</script\s*>""",
     re.IGNORECASE,
 )
 
@@ -637,12 +637,19 @@ def _iter_ld_dicts(node: object):
 def _find_job_posting(html_text: str) -> dict | None:
     for match in _JSON_LD_RE.finditer(html_text):
         body = match.group(1).strip()
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError:
+        data = None
+        for cand in (body, html.unescape(body)):
+            try:
+                data = json.loads(cand, strict=False)
+                break
+            except (json.JSONDecodeError, ValueError):
+                continue
+        if data is None:
             continue
         for candidate in _iter_ld_dicts(data):
-            if candidate.get("@type") == "JobPosting" or "JobPosting" in (candidate.get("@type") or []):
+            kind = candidate.get("@type")
+            kinds = kind if isinstance(kind, list) else [kind]
+            if any(isinstance(k, str) and k.lower() == "jobposting" for k in kinds):
                 return candidate
     return None
 
