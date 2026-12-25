@@ -979,29 +979,93 @@ async def extract_breezy(http: AsyncHTTPClient, slug: str, full_content: bool) -
 
 
 async def extract_rippling(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://ats.rippling.com/api/v1/board/{slug}/jobs"
+    company_name = slug.replace("-", " ").title()
+    extracted: List[Dict[str, Any]] = []
+    now_iso = datetime.now(timezone.utc).isoformat()
+    seen_ids = set()
+
+    # Primary: Rippling public ATS v2 API (ats.rippling.com is Cloudflare-blocked; api.rippling.com works cleanly).
+    page = 0
+    v2_status = 0
+    while page < 10:
+        url_v2 = f"https://api.rippling.com/platform/api/ats/v2/board/{slug}/jobs?page={page}&pageSize=100"
+        st, data = await http.get_json(url_v2)
+        if page == 0:
+            v2_status = st
+        if st != 200 or not isinstance(data, dict):
+            break
+        items = data.get("items") or []
+        if not items:
+            break
+        for j in items:
+            if not isinstance(j, dict):
+                continue
+            jid = str(j.get("id") or j.get("uuid") or "")
+            if not jid or jid in seen_ids:
+                continue
+            seen_ids.add(jid)
+            locs = j.get("locations") or []
+            loc_labels = [str(l.get("name") or "").strip() for l in locs if isinstance(l, dict) and l.get("name")]
+            loc_str = "; ".join(dict.fromkeys(loc_labels))
+            cc_us = any(str(l.get("countryCode") or "").upper() == "US" for l in locs if isinstance(l, dict))
+            wt_raw = next((str(l.get("workplaceType") or "").upper() for l in locs if isinstance(l, dict) and l.get("workplaceType")), "")
+            office = {"REMOTE": "Remote", "HYBRID": "Hybrid", "ON_SITE": "Onsite", "ONSITE": "Onsite"}.get(wt_raw, "")
+            dept_obj = j.get("department") or {}
+            dept = (dept_obj.get("displayName") or dept_obj.get("name") or dept_obj.get("label") or "") if isinstance(dept_obj, dict) else ""
+            title = (j.get("name") or "").strip()
+            extracted.append({
+                "job_id": f"rippling_{slug}_{jid}",
+                "platform": "rippling",
+                "company_name": company_name,
+                "company_slug": slug,
+                "title": title,
+                "location": loc_str,
+                "is_us": 1 if (cc_us or is_us_location(loc_str, extra_text=title)) else 0,
+                "apply_url": j.get("url") or f"https://ats.rippling.com/{slug}/jobs/{jid}",
+                "department": dept,
+                "office": office,
+                "employment_type": "",
+                "posted_at": "",
+                "updated_at": "",
+                "raw_timestamp": "",
+                "content": "",
+                "extracted_at": now_iso,
+            })
+        total_pages = int(data.get("totalPages") or 1)
+        page += 1
+        if page >= total_pages:
+            break
+
+    if v2_status == 200:
+        return 200, extracted
+
+    # Fallback: Rippling public ATS v1 API on api.rippling.com (returns full list in one call).
+    url = f"https://api.rippling.com/platform/api/ats/v1/board/{slug}/jobs"
     status, data = await http.get_json(url)
     if status != 200 or not isinstance(data, list):
-        return status, []
-
-    company_name = slug.replace("-", " ").title()
-    extracted = []
-    now_iso = datetime.now(timezone.utc).isoformat()
+        return status or v2_status, []
 
     for j in data:
         if not isinstance(j, dict):
             continue
-        work_loc = (j.get("workLocation") or {}).get("label", "")
+        jid = str(j.get("uuid") or "")
+        if not jid or jid in seen_ids:
+            continue
+        seen_ids.add(jid)
+        work_loc = (j.get("workLocation") or {}).get("label", "") if isinstance(j.get("workLocation"), dict) else ""
+        dept_obj = j.get("department") or {}
+        dept = (dept_obj.get("name") or dept_obj.get("label") or "") if isinstance(dept_obj, dict) else ""
+        title = (j.get("name") or "").strip()
         extracted.append({
-            "job_id": f"rippling_{slug}_{j.get('uuid')}",
+            "job_id": f"rippling_{slug}_{jid}",
             "platform": "rippling",
             "company_name": company_name,
             "company_slug": slug,
-            "title": j.get("name", "").strip(),
+            "title": title,
             "location": work_loc.strip(),
-            "is_us": 1 if is_us_location(work_loc, extra_text=j.get("name", "")) else 0,
-            "apply_url": j.get("url", ""),
-            "department": (j.get("department") or {}).get("name", ""),
+            "is_us": 1 if is_us_location(work_loc, extra_text=title) else 0,
+            "apply_url": j.get("url") or f"https://ats.rippling.com/{slug}/jobs/{jid}",
+            "department": dept,
             "office": "",
             "employment_type": "",
             "posted_at": "",
@@ -1875,9 +1939,11 @@ async def extract_paylocity(http: AsyncHTTPClient, slug: str, full_content: bool
 
 
 async def extract_dayforce(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    tenant, site, culture = "", "CANDIDATEPORTAL", "en-US"
+    tenant, site, culture, host = "", "CANDIDATEPORTAL", "en-US", ""
     if slug_or_url.startswith("http"):
-        p = urlparse(slug_or_url).path.strip("/").split("/")
+        parsed = urlparse(slug_or_url)
+        host = parsed.netloc
+        p = parsed.path.strip("/").split("/")
         if len(p) >= 3:
             culture, tenant, site = p[0], p[1], p[2]
         elif len(p) == 2:
@@ -1897,41 +1963,56 @@ async def extract_dayforce(http: AsyncHTTPClient, slug_or_url: str, full_content
         return 0, []
 
     company_name = ""
-    if host and not host.lower().startswith("recruiting"):
+    if host and not host.lower().startswith(("recruiting", "jobs")):
         sub = host.split(".")[0].strip()
         if sub and not _is_garbage_company_name(sub):
             company_name = sub.replace("-", " ").title()
-    if _is_garbage_company_name(company_name):
+    if not company_name or _is_garbage_company_name(company_name):
         company_name = tenant.replace("-", " ").title()
     now_iso = datetime.now(timezone.utc).isoformat()
-    extracted = []
+    extracted: List[Dict[str, Any]] = []
+    seen_ids = set()
 
-    # 1. Dayforce Geo Search API with CSRF token
+    # 1. Dayforce Geo Search API with CSRF token (paginated)
     csrf_st, csrf_data = await http.get_json("https://jobs.dayforcehcm.com/api/auth/csrf")
     csrf_token = csrf_data.get("csrfToken") if (csrf_st == 200 and isinstance(csrf_data, dict)) else ""
 
     headers = {"X-CSRF-TOKEN": csrf_token, "Content-Type": "application/json"} if csrf_token else {"Content-Type": "application/json"}
     search_url = f"https://jobs.dayforcehcm.com/api/geo/{tenant}/jobposting/search"
-    body = {
-        "clientNamespace": tenant,
-        "jobBoardCode": site,
-        "cultureCode": culture,
-        "paginationStart": 0
-    }
-    st, res = await http.post_json(search_url, body, headers=headers)
-    if st == 200 and isinstance(res, dict):
+    st = 0
+    offset = 0
+    max_pages = 20  # up to 500 postings per board
+    for _ in range(max_pages):
+        body = {
+            "clientNamespace": tenant,
+            "jobBoardCode": site,
+            "cultureCode": culture,
+            "paginationStart": offset,
+        }
+        st, res = await http.post_json(search_url, body, headers=headers)
+        if st != 200 or not isinstance(res, dict):
+            break
         postings = res.get("jobPostings") or []
+        if not postings:
+            break
         for p in postings:
             jid = str(p.get("jobPostingId") or "")
+            if not jid or jid in seen_ids:
+                continue
+            seen_ids.add(jid)
             title = (p.get("jobTitle") or "").strip()
             loc_list = p.get("postingLocations") or []
             loc_strs = []
+            has_us = False
             for a in loc_list:
                 if isinstance(a, dict):
+                    cc = str(a.get("isoCountryCode") or "").upper()
+                    if cc == "US":
+                        has_us = True
                     parts = [a.get("cityName", ""), a.get("stateCode", ""), a.get("isoCountryCode", "")]
                     loc_strs.append(", ".join([pt for pt in parts if pt]))
             loc = "; ".join(loc_strs)
-            is_rem = bool(p.get("hasVirtualLocation")) or "remote" in title.lower() or is_us_location(loc, extra_text=title)
+            is_us = has_us or is_us_location(loc, extra_text=title)
             created = p.get("postingStartTimestampUTC") or ""
             apply_u = f"https://jobs.dayforcehcm.com/{culture}/{tenant}/{site}/jobs/{jid}"
             extracted.append({
@@ -1941,7 +2022,7 @@ async def extract_dayforce(http: AsyncHTTPClient, slug_or_url: str, full_content
                 "company_slug": tenant,
                 "title": title,
                 "location": loc,
-                "is_us": 1 if is_rem else 0,
+                "is_us": 1 if is_us else 0,
                 "apply_url": apply_u,
                 "department": "",
                 "office": "Remote" if p.get("hasVirtualLocation") else "",
@@ -1949,11 +2030,15 @@ async def extract_dayforce(http: AsyncHTTPClient, slug_or_url: str, full_content
                 "posted_at": parse_to_iso(created),
                 "updated_at": "",
                 "raw_timestamp": str(created),
-                "content": clean_html(p.get("jobDescription", "")) if full_content else "",
+                "content": clean_html(p.get("jobDescription", ""))[:12000],
                 "extracted_at": now_iso,
             })
-        if extracted:
-            return 200, extracted
+        max_count = int(res.get("maxCount") or 0)
+        offset += len(postings)
+        if offset >= max_count:
+            break
+    if extracted or st == 200:
+        return 200, extracted
 
     # 2. HTML scraping fallback
     url_html = f"https://jobs.dayforcehcm.com/{culture}/{tenant}/{site}"
