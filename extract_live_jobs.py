@@ -36,7 +36,8 @@ import random
 import email.utils
 import glob
 from datetime import datetime, timezone, timedelta
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse, urljoin, parse_qs, urlencode, quote, unquote
+from xml.etree import ElementTree as ET
 from typing import List, Dict, Any, Optional, Tuple
 from collections import defaultdict
 
@@ -543,6 +544,116 @@ class AsyncHTTPClient:
                     except Exception:
                         return 0, None
         return 0, None
+
+    async def post_text(
+        self,
+        url: str,
+        params: Optional[Dict[str, str]] = None,
+        data: Any = None,
+        headers: Optional[Dict[str, str]] = None,
+        max_retries: int = 2,
+    ) -> Tuple[int, Optional[str]]:
+        """Performs async POST and returns raw text with host pacing and circuit breaker."""
+        full_url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}" if params else url
+        host = self._get_host(full_url)
+        host_sem = self._get_host_sem(host)
+
+        req_headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
+        if headers:
+            req_headers.update(headers)
+
+        for attempt in range(max_retries + 1):
+            async with self.semaphore:
+                async with host_sem:
+                    await self._wait_for_host(host)
+                    if not HAS_AIOHTTP or not self._session:
+                        import urllib.request
+                        try:
+                            payload = urlencode(data).encode("utf-8") if isinstance(data, dict) else (data if isinstance(data, (bytes, type(None))) else str(data).encode("utf-8"))
+                            req = urllib.request.Request(full_url, data=payload or b"", headers=req_headers, method="POST")
+                            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                                return resp.status, resp.read().decode("utf-8", errors="replace")
+                        except urllib.error.HTTPError as e:
+                            if e.code in (429, 503) and attempt < max_retries:
+                                retry_after = self._parse_retry_after(e.headers.get("Retry-After"))
+                                backoff = min(6.0, max(1.5, retry_after or (1.5 * (2 ** attempt) + random.uniform(0.3, 1.0))))
+                                self._host_cooldown_until[host] = time.monotonic() + backoff
+                                await asyncio.sleep(backoff)
+                                continue
+                            return e.code, None
+                        except Exception:
+                            return 0, None
+                    try:
+                        async with self._session.post(full_url, data=data, headers=headers) as resp:
+                            if resp.status == 200:
+                                return 200, await resp.text(errors="replace")
+                            elif resp.status in (429, 503) and attempt < max_retries:
+                                retry_after = self._parse_retry_after(resp.headers.get("Retry-After"))
+                                backoff = min(6.0, max(1.5, retry_after or (1.5 * (2 ** attempt) + random.uniform(0.3, 1.0))))
+                                self._host_cooldown_until[host] = time.monotonic() + backoff
+                                await asyncio.sleep(backoff)
+                                continue
+                            return resp.status, None
+                    except (asyncio.TimeoutError, aiohttp.ClientError):
+                        return 0, None
+                    except Exception:
+                        return 0, None
+        return 0, None
+
+    async def get_text_capped(
+        self,
+        url: str,
+        headers: Optional[Dict[str, str]] = None,
+        max_bytes: int = 4_000_000,
+        follow_redirects: bool = False,
+        read_deadline: float = 8.0,
+    ) -> Tuple[int, Optional[str], Dict[str, str]]:
+        """GET with bounded streaming read (prevents OOM/timeouts on 100MB+ XML feeds) and optional manual redirect handling."""
+        host = self._get_host(url)
+        host_sem = self._get_host_sem(host)
+        req_headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
+        if headers:
+            req_headers.update(headers)
+        async with self.semaphore:
+            async with host_sem:
+                await self._wait_for_host(host)
+                if not HAS_AIOHTTP or not self._session:
+                    import urllib.request
+                    class _NoRedir(urllib.request.HTTPRedirectHandler):
+                        def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                            return None
+                    try:
+                        opener = urllib.request.build_opener() if follow_redirects else urllib.request.build_opener(_NoRedir)
+                        req = urllib.request.Request(url, headers=req_headers)
+                        with opener.open(req, timeout=self.timeout) as resp:
+                            rh = {k.lower(): v for k, v in resp.headers.items()}
+                            return resp.status, resp.read(max_bytes).decode("utf-8", errors="replace"), rh
+                    except urllib.error.HTTPError as e:
+                        rh = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+                        return e.code, None, rh
+                    except Exception:
+                        return 0, None, {}
+                chunks: List[bytes] = []
+                rh: Dict[str, str] = {}
+                try:
+                    t0 = time.monotonic()
+                    async with self._session.get(url, headers=headers, allow_redirects=follow_redirects) as resp:
+                        rh = {k.lower(): v for k, v in resp.headers.items()}
+                        if resp.status != 200:
+                            return resp.status, None, rh
+                        total = 0
+                        async for chunk in resp.content.iter_chunked(65536):
+                            chunks.append(chunk)
+                            total += len(chunk)
+                            if total >= max_bytes or (time.monotonic() - t0) >= read_deadline:
+                                break
+                        return 200, b"".join(chunks).decode("utf-8", errors="replace"), rh
+                except (asyncio.TimeoutError, aiohttp.ClientError):
+                    if chunks:
+                        return 200, b"".join(chunks).decode("utf-8", errors="replace"), rh
+                    return 0, None, {}
+                except Exception:
+                    return 0, None, {}
 
 
 _GARBAGE_COMPANY_RE = re.compile(
@@ -1194,15 +1305,202 @@ def extract_jsonld_job_postings(html: str) -> List[Dict[str, Any]]:
     return jobs
 
 
+_GEM_BASE_URL = "https://jobs.gem.com"
+_GEM_GRAPHQL_URL = f"{_GEM_BASE_URL}/api/public/graphql/batch"
+_GEM_DETAIL_BATCH_SIZE = 20
+_GEM_MAX_ENRICH_JOBS = 200
+_GEM_LIST_QUERY = """
+query JobBoardList($boardId: String!) {
+  oatsExternalJobPostings(boardId: $boardId) {
+    jobPostings {
+      id
+      extId
+      title
+      locations { id name city isoCountry isRemote extId __typename }
+      job {
+        id
+        department { id name extId __typename }
+        locationType
+        employmentType
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+}
+"""
+_GEM_DETAIL_QUERY = """
+query ExternalJobPostingQuery($boardId: String!, $extId: String!) {
+  oatsExternalJobPosting(boardId: $boardId, extId: $extId) {
+    id
+    title
+    descriptionHtml
+    extId
+    startDateTs
+    firstPublishedTsSec
+    companyUrl
+    locations { id extId name city isoCountry isRemote __typename }
+    job {
+      id
+      locationType
+      employmentType
+      requisitionId
+      teamDisplayName
+      department { id extId name __typename }
+      __typename
+    }
+    compensationHtml
+    __typename
+  }
+}
+"""
+_GEM_EMP_MAP = {
+    "FULL_TIME": "FULL_TIME", "FULLTIME": "FULL_TIME",
+    "PART_TIME": "PART_TIME", "PARTTIME": "PART_TIME",
+    "CONTRACT": "CONTRACT", "CONTRACTOR": "CONTRACT",
+    "TEMPORARY": "TEMPORARY", "TEMP": "TEMPORARY",
+    "INTERN": "INTERN", "INTERNSHIP": "INTERN",
+}
+
+
+def _gem_epoch_sec_to_iso(ts: Any) -> str:
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+        except (OSError, OverflowError, ValueError):
+            return ""
+    return ""
+
+
+def _gem_format_locations(locations: Any) -> Tuple[str, bool]:
+    if not isinstance(locations, list) or not locations:
+        return "", False
+    is_rem = any(isinstance(loc, dict) and loc.get("isRemote") is True for loc in locations)
+    first = next((loc for loc in locations if isinstance(loc, dict)), {})
+    parts = [str(first.get("city") or "").strip(), str(first.get("isoCountry") or "").strip()]
+    loc_str = ", ".join(p for p in parts if p) or str(first.get("name") or "").strip()
+    if not loc_str and is_rem:
+        loc_str = "Remote"
+    return loc_str, is_rem
+
+
 async def extract_gem(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://api.gem.com/job_board/v0/{slug}/job_posts"
-    status, data = await http.get_json(url)
-    if status != 200:
-        return status, []
-    items = data if isinstance(data, list) else (data.get("job_posts") or [])
-    company_name = slug.replace("-", " ").title()
-    extracted = []
+    slug_clean = (slug or "").strip().strip("/")
+    if slug_clean.startswith(("http://", "https://")):
+        slug_clean = urlparse(slug_clean).path.strip("/").split("/")[0]
+    if not slug_clean:
+        return 400, []
+    company_name = slug_clean.replace("-", " ").title()
     now_iso = datetime.now(timezone.utc).isoformat()
+    gql_headers = {
+        "Origin": _GEM_BASE_URL,
+        "Referer": f"{_GEM_BASE_URL}/{quote(slug_clean, safe='')}",
+    }
+    list_payload = [{
+        "operationName": "JobBoardList",
+        "variables": {"boardId": slug_clean},
+        "query": _GEM_LIST_QUERY,
+    }]
+    status, batch = await http.post_json(_GEM_GRAPHQL_URL, list_payload, headers=gql_headers, max_retries=1)
+    if status == 200 and isinstance(batch, list) and batch:
+        first = batch[0] if isinstance(batch[0], dict) else {}
+        if first.get("errors"):
+            return 404, []
+        postings = (((first.get("data") or {}).get("oatsExternalJobPostings") or {}).get("jobPostings")) or []
+        extracted: List[Dict[str, Any]] = []
+        id_to_job: Dict[str, Dict[str, Any]] = {}
+        for p in postings:
+            if not isinstance(p, dict):
+                continue
+            ext_id = str(p.get("extId") or p.get("id") or "").strip()
+            title = str(p.get("title") or "").strip()
+            if not ext_id or not title:
+                continue
+            loc_str, is_rem = _gem_format_locations(p.get("locations"))
+            job_obj = p.get("job") if isinstance(p.get("job"), dict) else {}
+            dept_obj = job_obj.get("department") if isinstance(job_obj.get("department"), dict) else {}
+            emp_raw = str(job_obj.get("employmentType") or "").strip()
+            emp_type = _GEM_EMP_MAP.get(emp_raw.upper(), emp_raw)
+            loc_type = str(job_obj.get("locationType") or "").strip()
+            rec = {
+                "job_id": f"gem_{slug_clean}_{ext_id}",
+                "platform": "gem",
+                "company_name": company_name,
+                "company_slug": slug_clean,
+                "title": title,
+                "location": loc_str,
+                "is_us": 1 if (is_rem or is_us_location(loc_str, extra_text=title)) else 0,
+                "apply_url": f"{_GEM_BASE_URL}/{quote(slug_clean, safe='')}/{quote(ext_id, safe='')}",
+                "department": str(dept_obj.get("name") or "").strip(),
+                "office": "Remote" if is_rem else "",
+                "employment_type": emp_type,
+                "work_mode": loc_type,
+                "posted_at": "",
+                "updated_at": "",
+                "raw_timestamp": "",
+                "content": "",
+                "extracted_at": now_iso,
+            }
+            extracted.append(rec)
+            id_to_job[ext_id] = rec
+
+        if full_content and id_to_job:
+            ext_ids = list(id_to_job.keys())[:_GEM_MAX_ENRICH_JOBS]
+            sem = asyncio.Semaphore(4)
+
+            async def _fetch_batch(batch_ids: List[str]) -> None:
+                payload = [{
+                    "operationName": "ExternalJobPostingQuery",
+                    "variables": {"boardId": slug_clean, "extId": eid},
+                    "query": _GEM_DETAIL_QUERY,
+                } for eid in batch_ids]
+                async with sem:
+                    b_st, results = await http.post_json(_GEM_GRAPHQL_URL, payload, headers=gql_headers, max_retries=1)
+                if b_st != 200 or not isinstance(results, list):
+                    return
+                for eid, res in zip(batch_ids, results):
+                    if not isinstance(res, dict) or res.get("errors"):
+                        continue
+                    detail = (res.get("data") or {}).get("oatsExternalJobPosting")
+                    if not isinstance(detail, dict):
+                        continue
+                    rec = id_to_job[eid]
+                    desc_html = detail.get("descriptionHtml") or ""
+                    if isinstance(desc_html, str) and desc_html.strip():
+                        rec["content"] = clean_html(desc_html)
+                    for key in ("firstPublishedTsSec", "startDateTs"):
+                        iso = _gem_epoch_sec_to_iso(detail.get(key))
+                        if iso:
+                            rec["posted_at"] = iso
+                            rec["raw_timestamp"] = str(detail.get(key))
+                            break
+                    comp_html = detail.get("compensationHtml") or ""
+                    if isinstance(comp_html, str) and comp_html.strip():
+                        rec["salary"] = clean_html(comp_html)[:500]
+                    d_job = detail.get("job") if isinstance(detail.get("job"), dict) else {}
+                    if d_job.get("employmentType") and not rec["employment_type"]:
+                        raw_e = str(d_job["employmentType"])
+                        rec["employment_type"] = _GEM_EMP_MAP.get(raw_e.upper(), raw_e)
+                    if d_job.get("locationType") and not rec.get("work_mode"):
+                        rec["work_mode"] = str(d_job["locationType"])
+
+            batches = [ext_ids[i:i + _GEM_DETAIL_BATCH_SIZE] for i in range(0, len(ext_ids), _GEM_DETAIL_BATCH_SIZE)]
+            await asyncio.gather(*(_fetch_batch(b) for b in batches), return_exceptions=True)
+
+        return 200, extracted
+
+    # Avoid hammering legacy api.gem.com during active 503 outages on jobs.gem.com.
+    if status == 503:
+        return 503, []
+
+    # Fallback to legacy REST API if GraphQL endpoint moved/404s.
+    url = f"https://api.gem.com/job_board/v0/{slug_clean}/job_posts"
+    l_status, data = await http.get_json(url)
+    if l_status != 200:
+        return (l_status or status), []
+    items = data if isinstance(data, list) else ((data or {}).get("job_posts") or [])
+    extracted = []
     for j in items:
         if not isinstance(j, dict):
             continue
@@ -1211,14 +1509,14 @@ async def extract_gem(http: AsyncHTTPClient, slug: str, full_content: bool) -> T
         pub = j.get("published_at") or j.get("created_at") or ""
         content_raw = j.get("content") or ""
         extracted.append({
-            "job_id": f"gem_{slug}_{job_id}",
+            "job_id": f"gem_{slug_clean}_{job_id}",
             "platform": "gem",
             "company_name": company_name,
-            "company_slug": slug,
+            "company_slug": slug_clean,
             "title": (j.get("title") or "").strip(),
             "location": loc,
             "is_us": 1 if (j.get("is_remote") or is_us_location(loc, extra_text=j.get("title", ""))) else 0,
-            "apply_url": j.get("absolute_url") or f"https://jobs.gem.com/{slug}/{job_id}",
+            "apply_url": j.get("absolute_url") or f"{_GEM_BASE_URL}/{slug_clean}/{job_id}",
             "department": j.get("department") or "",
             "office": "Remote" if j.get("is_remote") else "",
             "employment_type": j.get("employment_type") or "",
@@ -1228,7 +1526,7 @@ async def extract_gem(http: AsyncHTTPClient, slug: str, full_content: bool) -> T
             "content": clean_html(content_raw) if full_content else "",
             "extracted_at": now_iso,
         })
-    return status, extracted
+    return l_status, extracted
 
 
 async def extract_dover(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
@@ -1566,38 +1864,228 @@ async def extract_fountain(http: AsyncHTTPClient, slug: str, full_content: bool)
     return 200, extracted
 
 
+_ICIMS_PASSWORD_FIELD = 'name="loginToAccessPortalPassword"'
+_ICIMS_MAX_PAGES = 15
+_ICIMS_JOB_CARD_RE = re.compile(
+    r'<li[^>]+class="[^"]*iCIMS_JobCardItem[^"]*"[^>]*>(?P<body>.*?)</li>',
+    re.DOTALL | re.IGNORECASE,
+)
+_ICIMS_JOB_ANCHOR_RE = re.compile(
+    r'<a[^>]+href="(?P<href>https?://[^"]*?/jobs/(?P<id>\d+)/[^"]*?/job[^"]*)"[^>]*'
+    r'class="[^"]*iCIMS_Anchor[^"]*"[^>]*>(?P<inner>.*?)</a>',
+    re.DOTALL | re.IGNORECASE,
+)
+_ICIMS_TITLE_RE = re.compile(r'<h3[^>]*>(?P<title>.*?)</h3>', re.DOTALL | re.IGNORECASE)
+_ICIMS_LOCATION_RE = re.compile(
+    r'<span[^>]+class="[^"]*sr-only[^"]*field-label[^"]*"[^>]*>\s*Job Locations\s*</span>'
+    r'\s*<span[^>]*>\s*(?P<loc>[^<]*?)\s*</span>',
+    re.DOTALL | re.IGNORECASE,
+)
+_ICIMS_DATE_TITLE_RE = re.compile(
+    r'<span[^>]+title="(?P<date>\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM)?)"',
+    re.IGNORECASE,
+)
+_ICIMS_HEADER_TAG_RE = re.compile(
+    r'<dt[^>]*>(?P<label_html>.*?)</dt>\s*<dd[^>]*>\s*<span[^>]*>(?P<value>.*?)</span>',
+    re.DOTALL | re.IGNORECASE,
+)
+_ICIMS_DESC_RE = re.compile(
+    r'<div[^>]+class="[^"]*col-xs-12[^"]*description[^"]*"[^>]*>(?P<desc>.*?)</div>',
+    re.DOTALL | re.IGNORECASE,
+)
+_ICIMS_DASH_LOC_RE = re.compile(
+    r'^(?P<country>[A-Z]{2,3})-(?P<state>[A-Z0-9 ]{1,40})(?:-(?P<city>[^-].*))?$'
+)
+
+
+def _icims_strip(text: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", text or ""))).strip()
+
+
+def _icims_normalize_loc(raw: str) -> str:
+    m = _ICIMS_DASH_LOC_RE.match(raw)
+    if not m:
+        return raw
+    parts = [m.group("city"), m.group("state"), m.group("country")]
+    return ", ".join(p.strip() for p in parts if p and p.strip())
+
+
+def _icims_extract_card_loc(card_body: str) -> str:
+    m = _ICIMS_LOCATION_RE.search(card_body)
+    if m:
+        raw = _icims_strip(m.group("loc"))
+        if raw:
+            return _icims_normalize_loc(raw)
+    parts: Dict[str, str] = {}
+    for tag in _ICIMS_HEADER_TAG_RE.finditer(card_body):
+        label = _icims_strip(tag.group("label_html")).lower()
+        value = _icims_strip(tag.group("value"))
+        if not value:
+            continue
+        if "city" in label:
+            parts["city"] = value
+        elif "state" in label or "province" in label:
+            parts["state"] = value
+        elif "country" in label:
+            parts["country"] = value
+    if parts:
+        return ", ".join(p for p in (parts.get("city"), parts.get("state"), parts.get("country")) if p)
+    return ""
+
+
+def _icims_extract_header_val(card_body: str, label_match: str) -> str:
+    needle = label_match.lower()
+    for tag in _ICIMS_HEADER_TAG_RE.finditer(card_body):
+        if _icims_strip(tag.group("label_html")).lower() == needle:
+            val = _icims_strip(tag.group("value"))
+            if val:
+                return val
+    return ""
+
+
+def _icims_extract_posted_at(card_body: str) -> Tuple[str, str]:
+    m = _ICIMS_DATE_TITLE_RE.search(card_body)
+    if not m:
+        return "", ""
+    raw = m.group("date").strip()
+    for fmt in ("%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M"):
+        try:
+            dt = datetime.strptime(raw, fmt).replace(tzinfo=timezone.utc)
+            return dt.isoformat(), raw
+        except ValueError:
+            continue
+    return "", raw
+
+
+def _icims_host_label(base_url: str) -> str:
+    host = (urlparse(base_url).hostname or "").lower()
+    if host.startswith("careers-"):
+        return host[len("careers-"):].split(".", 1)[0]
+    if host.startswith("uscareers-"):
+        return host[len("uscareers-"):].split(".", 1)[0]
+    return host.split(".", 1)[0]
+
+
+def _icims_strip_iframe(url: str) -> str:
+    cleaned = re.sub(r"([?&])in_iframe=1&?", r"\1", url)
+    return cleaned.rstrip("?&")
+
+
 async def extract_icims(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://{slug}.icims.com/jobs/search?in_iframe=1"
-    status, html = await http.get_text(url)
-    if status != 200 or not html:
-        url_root = f"https://{slug}.icims.com"
-        st, h = await http.get_text(url_root)
-        if st == 200 and h:
-            status, html = st, h
-        else:
-            return status, []
-    company_name = slug.replace("-", " ").title()
-    extracted = []
+    raw_slug = (slug or "").strip().rstrip("/")
+    if not raw_slug:
+        return 400, []
+    candidates: List[str] = []
+    if raw_slug.startswith(("http://", "https://")):
+        parsed = urlparse(raw_slug)
+        candidates.append(f"{parsed.scheme}://{parsed.netloc}")
+    elif "." in raw_slug:
+        candidates.append(f"https://{raw_slug}")
+    else:
+        candidates.append(f"https://careers-{raw_slug}.icims.com")
+        if not raw_slug.startswith(("careers-", "uscareers-")):
+            candidates.append(f"https://{raw_slug}.icims.com")
+
+    base_url = ""
+    first_html = ""
+    status = 0
+    for cand in candidates:
+        search_url = f"{cand}/jobs/search?ss=1&pr=0&in_iframe=1"
+        st, body = await http.get_text(search_url, max_retries=1)
+        status = st or status
+        if st in (403, 503) and body and _ICIMS_PASSWORD_FIELD in body:
+            return st, []
+        if st == 200 and body:
+            if _ICIMS_PASSWORD_FIELD in body:
+                return 403, []
+            base_url = cand
+            first_html = body
+            break
+    if not base_url or not first_html:
+        return status, []
+
+    host_label = _icims_host_label(base_url) or raw_slug
+    company_name = host_label.replace("-", " ").title()
     now_iso = datetime.now(timezone.utc).isoformat()
-    ld_jobs = extract_jsonld_job_postings(html)
+    extracted: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+
+    def _absorb_cards(page_html: str) -> int:
+        added = 0
+        for card in _ICIMS_JOB_CARD_RE.finditer(page_html):
+            body = card.group("body")
+            anchor = _ICIMS_JOB_ANCHOR_RE.search(body)
+            if anchor is None:
+                continue
+            jid = anchor.group("id")
+            if jid in seen_ids:
+                continue
+            t_m = _ICIMS_TITLE_RE.search(anchor.group("inner"))
+            title = _icims_strip(t_m.group("title")) if t_m else ""
+            if not title:
+                continue
+            seen_ids.add(jid)
+            added += 1
+            loc_str = _icims_extract_card_loc(body)
+            posted_iso, raw_ts = _icims_extract_posted_at(body)
+            desc_m = _ICIMS_DESC_RE.search(body)
+            snippet = _icims_strip(desc_m.group("desc")) if desc_m else ""
+            # Leave content blank for short search-card snippets so _fill_jd fetches the full iframe JSON-LD description.
+            content_val = snippet if (full_content and len(snippet) >= 250) else ""
+            apply_u = _icims_strip_iframe(html.unescape(anchor.group("href")))
+            extracted.append({
+                "job_id": f"icims_{host_label}_{jid}",
+                "platform": "icims",
+                "company_name": company_name,
+                "company_slug": host_label,
+                "title": title,
+                "location": loc_str,
+                "is_us": 1 if is_us_location(loc_str, extra_text=title) else 0,
+                "apply_url": apply_u,
+                "department": _icims_extract_header_val(body, "Category"),
+                "office": "",
+                "employment_type": "",
+                "posted_at": posted_iso,
+                "updated_at": "",
+                "raw_timestamp": raw_ts,
+                "content": content_val,
+                "extracted_at": now_iso,
+            })
+        return added
+
+    added_p0 = _absorb_cards(first_html)
+    if added_p0 > 0:
+        for page_num in range(1, _ICIMS_MAX_PAGES):
+            p_url = f"{base_url}/jobs/search?ss=1&pr={page_num}&in_iframe=1"
+            p_st, p_html = await http.get_text(p_url, max_retries=1)
+            if p_st != 200 or not p_html or _ICIMS_PASSWORD_FIELD in p_html:
+                break
+            if _absorb_cards(p_html) == 0:
+                break
+        return 200, extracted
+
+    # Fallback: JSON-LD embedded on search page (some custom templates)
+    ld_jobs = extract_jsonld_job_postings(first_html)
     if ld_jobs:
         for j in ld_jobs:
-            title = j.get("title", "").strip()
+            title = (j.get("title") or "").strip()
+            if not title:
+                continue
             loc_obj = j.get("jobLocation", {}).get("address", {}) if isinstance(j.get("jobLocation"), dict) else {}
-            loc = f"{loc_obj.get('addressLocality', '')}, {loc_obj.get('addressRegion', '')}".strip(", ")
-            u = j.get("url") or ""
+            loc = ", ".join(p for p in (loc_obj.get("addressLocality"), loc_obj.get("addressRegion"), loc_obj.get("addressCountry")) if p)
+            u = _icims_strip_iframe(j.get("url") or "")
             jid = u.split("/jobs/")[1].split("/")[0] if "/jobs/" in u else str(hash(title))
             date_p = j.get("datePosted") or ""
             extracted.append({
-                "job_id": f"icims_{slug}_{jid}",
+                "job_id": f"icims_{host_label}_{jid}",
                 "platform": "icims",
                 "company_name": company_name,
-                "company_slug": slug,
+                "company_slug": host_label,
                 "title": title,
                 "location": loc,
                 "is_us": 1 if is_us_location(loc, extra_text=title) else 0,
                 "apply_url": u,
-                "department": "",
+                "department": j.get("occupationalCategory") or "",
                 "office": "",
                 "employment_type": j.get("employmentType") or "",
                 "posted_at": parse_to_iso(date_p),
@@ -1608,67 +2096,437 @@ async def extract_icims(http: AsyncHTTPClient, slug: str, full_content: bool) ->
             })
         if extracted:
             return 200, extracted
-    matches = re.findall(
-        r'href=[\"\'](https?://[^/]+/jobs/(\d+)/([^/]+)/job[^\"]*)[\"\'][^>]*>\s*(?:<span[^>]*>)?([^<]+)',
-        html, re.I
-    )
-    seen_ids = set()
-    for a_url, jid, slug_t, title in matches:
-        if jid in seen_ids:
+    return 200, []
+
+
+# ---------------------------------------------------------------------------
+# Taleo Enterprise + Taleo Business Edition (TBE)
+# ---------------------------------------------------------------------------
+_TBE_MAX_PAGES = 25
+_TBE_ROW_PARAM_RE = re.compile(r"([?&])rowFrom=[^&#]*&?")
+_TBE_NEXT_ROW_RE = re.compile(
+    r'<a[^>]+href="[^"]*searchResults\?next\b[^"]*?\browFrom=(\d+)',
+    re.IGNORECASE,
+)
+_TBE_JOB_LINK_RE = re.compile(
+    r'<a[^>]+href="(?P<href>[^"]*viewRequisition[^"]*\brid=(?P<rid>\d+)[^"]*)"'
+    r'[^>]*class="(?:[^"]*\s)?viewJobLink(?:\s[^"]*)?"[^>]*>'
+    r'(?P<title>.*?)</a>',
+    re.DOTALL | re.IGNORECASE,
+)
+_TE_MAX_PAGES = 20
+_TE_LEGACY_MAX_PAGES = 10
+_TE_LEGACY_PAGE_SIZE = 100
+_TE_HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.taleo\.net$")
+_TE_SECTION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+_TE_SECTION_PATH_RE = re.compile(r"^/careersection/([^/]+)(?:/(?:[A-Za-z0-9_-]+\.[A-Za-z0-9]+)?)?$")
+_TE_PORTAL_RE = re.compile(r"\bportal=(\d{3,})")
+_TE_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_TE_HISTORY_INPUT_RE = re.compile(r"<input\b[^>]*\binitialHistory\b[^>]*>", re.IGNORECASE)
+_TE_VALUE_RE = re.compile(r'\bvalue="([^"]*)"', re.IGNORECASE)
+_TE_BLOCK_END_RE = re.compile(r"</(?:p|div|li|ul|ol|h[1-6]|tr)>|<br\s*/?>", re.IGNORECASE)
+_TE_ESCAPE_RE = re.compile(r"\\(.)")
+_TE_PAGER_PLACE_RE = re.compile(r"[^-]+(?:-[^-]+){2,}")
+_TE_LEGACY_FIELDS_RE = re.compile(r"\blistRequisition:\s*\{[^{}]*?\b_hlid:\s*\[([^\]]*)\]")
+_TE_QUOTED_RE = re.compile(r"'([^'\\]*)'")
+_TE_INPUT_RE = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
+_TE_NAME_RE = re.compile(r'\bname="([^"]*)"', re.IGNORECASE)
+_TE_DATE_FORMATS = ("%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y", "%Y-%m-%d")
+_TE_BASIC_FILTERS = ("POSTING_DATE", "LOCATION", "JOB_FIELD")
+_TE_ADVANCED_FILTERS = (
+    "ORGANIZATION", "LOCATION", "JOB_FIELD", "JOB_NUMBER",
+    "URGENT_JOB", "EMPLOYEE_STATUS", "STUDY_LEVEL", "WILL_TRAVEL", "JOB_SHIFT",
+)
+
+
+def _te_collapse(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _te_text(value: Any) -> str:
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return _te_collapse(html.unescape(value))
+    return ""
+
+
+def _te_places(value: Any) -> List[str]:
+    if not isinstance(value, str):
+        return []
+    try:
+        decoded = json.loads(value)
+    except ValueError:
+        decoded = value
+    items = decoded if isinstance(decoded, list) else [decoded]
+    return [t for item in items if (t := _te_text(item))]
+
+
+def _te_parse_date(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = _te_collapse(value)
+    if not cleaned or len(cleaned) > 30:
+        return ""
+    for fmt in _TE_DATE_FORMATS:
+        try:
+            return datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc).isoformat()
+        except ValueError:
             continue
-        seen_ids.add(jid)
-        t_clean = title.strip()
-        if t_clean.lower() in ("title", "job title", "search", "") and slug_t:
-            import urllib.parse
-            t_clean = urllib.parse.unquote(slug_t).replace("-", " ").title()
-        loc_str = ""
-        loc_m = re.search(rf'{jid}.*?(?:Job Locations|Location).*?<span[^>]*>([^<]+)', html, re.DOTALL | re.I)
-        if loc_m:
-            loc_str = loc_m.group(1).strip()
-        clean_apply = a_url.replace("?in_iframe=1", "").replace("&in_iframe=1", "")
-        extracted.append({
-            "job_id": f"icims_{slug}_{jid}",
-            "platform": "icims",
-            "company_name": company_name,
-            "company_slug": slug,
-            "title": t_clean,
-            "location": loc_str,
-            "is_us": 1 if is_us_location(loc_str, extra_text=t_clean) else 0,
-            "apply_url": clean_apply,
-            "department": "",
-            "office": "",
-            "employment_type": "",
-            "posted_at": "",
-            "updated_at": "",
-            "raw_timestamp": "",
-            "content": "",
-            "extracted_at": now_iso,
-        })
-    return 200, extracted
+    return ""
+
+
+def _te_search_payload(page: int) -> Dict[str, Any]:
+    def _empty(names: Tuple[str, ...]) -> Dict[str, Any]:
+        return {"searchFilterSelections": [{"id": n, "selectedValues": []} for n in names]}
+    return {
+        "multilineEnabled": False,
+        "sortingSelection": {"sortBySelectionParam": "3", "ascendingSortingOrder": "false"},
+        "fieldData": {"fields": {"KEYWORD": "", "LOCATION": ""}, "valid": True},
+        "filterSelectionParam": _empty(_TE_BASIC_FILTERS),
+        "advancedSearchFiltersSelectionParam": _empty(_TE_ADVANCED_FILTERS),
+        "pageNo": page,
+    }
+
+
+def _te_row_identity(row: Dict[str, Any]) -> str:
+    key = _te_text(row.get("contestNo")) or _te_text(row.get("jobId"))
+    return key or json.dumps(row, sort_keys=True, default=str)
+
+
+def _te_extract_description(page_html: str) -> str:
+    tag = _TE_HISTORY_INPUT_RE.search(page_html)
+    if not tag:
+        return ""
+    val_m = _TE_VALUE_RE.search(tag.group(0))
+    if not val_m:
+        return ""
+    blocks: List[str] = []
+    for field in html.unescape(val_m.group(1)).split("!|!"):
+        decoded = unquote(field)
+        if not decoded.startswith("!*!"):
+            continue
+        frag = _TE_ESCAPE_RE.sub(r"\1", decoded[3:])
+        with_breaks = _TE_BLOCK_END_RE.sub("\n", frag)
+        plain = html.unescape(re.sub(r"<[^>]+>", " ", with_breaks))
+        lines = [_te_collapse(ln) for ln in plain.splitlines()]
+        text = "\n".join(ln for ln in lines if ln)
+        if text and text not in blocks:
+            blocks.append(text)
+    return "\n\n".join(blocks)[:25_000].strip()
+
+
+def _te_parse_slug(raw_slug: str) -> Optional[Tuple[str, str]]:
+    raw = (raw_slug or "").strip()
+    if not raw:
+        return None
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
+            return None
+        host = (parsed.hostname or "").lower().rstrip(".")
+        m = _TE_SECTION_PATH_RE.match(parsed.path)
+        section = m.group(1) if m else "ex"
+    elif "/" in raw:
+        host, _, section = raw.partition("/")
+        host = host.lower().rstrip(".")
+        section = section.strip("/") or "ex"
+    elif "." in raw:
+        host = raw.lower().rstrip(".")
+        section = "ex"
+    else:
+        host = f"{raw.lower()}.taleo.net"
+        section = "ex"
+    if not _TE_HOST_RE.match(host) or not _TE_SECTION_RE.match(section) or section == "rest":
+        return None
+    return host, section
+
+
+async def _extract_taleo_tbe(http: AsyncHTTPClient, url_raw: str) -> Tuple[int, List[Dict[str, Any]]]:
+    base = url_raw.partition("#")[0]
+    base = _TBE_ROW_PARAM_RE.sub(lambda m: m.group(1), base).rstrip("?&")
+    org_m = re.search(r"[?&]org=([^&#]+)", base)
+    org_slug = org_m.group(1) if org_m else (urlparse(base).hostname or "tbe").split(".", 1)[0]
+    company_name = org_slug.replace("-", " ").title()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    extracted: List[Dict[str, Any]] = []
+    seen: set = set()
+    row = 0
+    first_status = 0
+
+    for page_i in range(_TBE_MAX_PAGES):
+        page_url = base if row == 0 else f"{base}{'&' if '?' in base else '?'}rowFrom={row}"
+        st, page_html = await http.get_text(page_url, max_retries=1)
+        if page_i == 0:
+            first_status = st
+        if st != 200 or not page_html:
+            break
+        added = 0
+        for m in _TBE_JOB_LINK_RE.finditer(page_html):
+            rid = m.group("rid")
+            if rid in seen:
+                continue
+            title = _te_collapse(html.unescape(re.sub(r"<[^>]+>", " ", m.group("title"))))
+            if not title:
+                continue
+            seen.add(rid)
+            added += 1
+            href = urljoin(base, html.unescape(m.group("href")))
+            extracted.append({
+                "job_id": f"taleo_{org_slug}_{rid}",
+                "platform": "taleo",
+                "company_name": company_name,
+                "company_slug": org_slug,
+                "title": title,
+                "location": "",
+                "is_us": 1,  # Refined once detail page location is fetched via _fill_jd
+                "apply_url": href,
+                "department": "",
+                "office": "",
+                "employment_type": "",
+                "posted_at": "",
+                "updated_at": "",
+                "raw_timestamp": "",
+                "content": "",
+                "extracted_at": now_iso,
+            })
+        next_m = _TBE_NEXT_ROW_RE.search(page_html)
+        if not next_m:
+            break
+        next_row = int(next_m.group(1))
+        if added == 0 or next_row <= row:
+            break
+        row = next_row
+
+    return (200 if extracted or first_status == 200 else first_status), extracted
 
 
 async def extract_taleo(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://{slug}.taleo.net/careersection/ex/jobsearch.ftl"
-    status, html = await http.get_text(url)
-    if status != 200 or not html:
+    raw_slug = (slug or "").strip()
+    if "tbe.taleo.net" in raw_slug.lower():
+        tbe_url = raw_slug if raw_slug.startswith(("http://", "https://")) else f"https://{raw_slug}"
+        return await _extract_taleo_tbe(http, tbe_url)
+
+    parsed_te = _te_parse_slug(raw_slug)
+    if not parsed_te:
+        return 400, []
+    host, section = parsed_te
+    zone = host.split(".", 1)[0]
+    company_name = zone.replace("-", " ").title()
+    section_url = f"https://{host}/careersection/{section}"
+    search_url = f"{section_url}/jobsearch.ftl?lang=en"
+    page_headers = {"Accept-Encoding": "identity"}
+    status, page_html = await http.get_text(search_url, headers=page_headers, max_retries=1)
+    if status != 200 or not page_html:
         return status, []
-    company_name = slug.replace("-", " ").title()
-    extracted = []
+
+    title_m = _TE_TITLE_RE.search(page_html)
+    page_title = _te_collapse(html.unescape(title_m.group(1))).casefold() if title_m else ""
+    if any(tok in page_title for tok in ("unavailable", "not found", "zone maintenance")):
+        return 404, []
+
     now_iso = datetime.now(timezone.utc).isoformat()
-    ld_jobs = extract_jsonld_job_postings(html)
+    portal_m = _TE_PORTAL_RE.search(page_html)
+    if portal_m:
+        portal = portal_m.group(1)
+        api_url = f"https://{host}/careersection/rest/jobboard/searchjobs?lang=en&portal={portal}"
+        api_headers = {
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": f"https://{host}",
+            "Referer": search_url,
+            "tz": "GMT+00:00",
+            "tzname": "UTC",
+            "Accept-Encoding": "identity",
+        }
+        jobs_map: Dict[str, Dict[str, Any]] = {}
+        listed: set = set()
+        page_count = 1
+        page = 1
+        while page <= _TE_MAX_PAGES:
+            p_st, payload = await http.post_json(api_url, _te_search_payload(page), headers=api_headers, max_retries=1)
+            if p_st != 200 or not isinstance(payload, dict):
+                break
+            if payload.get("careerSectionUnAvailable") is True:
+                return 404, []
+            rows = payload.get("requisitionList")
+            paging = payload.get("pagingData") if isinstance(payload.get("pagingData"), dict) else {}
+            total = paging.get("totalCount")
+            if not isinstance(rows, list) or isinstance(total, bool) or not isinstance(total, int) or total < 0:
+                break
+            size = paging.get("pageSize")
+            page_size = size if (isinstance(size, int) and not isinstance(size, bool) and size > 0) else 25
+            page_count = max(page_count, -(-total // page_size))
+            identities = [_te_row_identity(r) for r in rows if isinstance(r, dict)]
+            # Do not exit early on short/empty page within page_count (totalCount can be inflated);
+            # past page_count stop once a page yields no unseen row identities.
+            if page > page_count and listed.issuperset(identities):
+                break
+            listed.update(identities)
+            for row_obj in rows:
+                if not isinstance(row_obj, dict):
+                    continue
+                contest = _te_text(row_obj.get("contestNo"))
+                key = contest or _te_text(row_obj.get("jobId"))
+                columns = row_obj.get("column")
+                title_idx = row_obj.get("linkedColumn")
+                if not key or not isinstance(columns, list) or not columns:
+                    continue
+                if not isinstance(title_idx, int) or isinstance(title_idx, bool) or not 0 <= title_idx < len(columns):
+                    continue
+                title = _te_text(columns[title_idx])
+                if not title:
+                    continue
+                named_locs = row_obj.get("locationsColumns")
+                loc_idxs = [
+                    i for i in (named_locs if isinstance(named_locs, list) else [])
+                    if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(columns)
+                ]
+                places: List[str] = []
+                for idx in loc_idxs:
+                    for place in _te_places(columns[idx]):
+                        if place not in places:
+                            places.append(place)
+                loc_str = "; ".join(places)
+                posted_iso = ""
+                raw_ts = ""
+                for idx, val in enumerate(columns):
+                    if idx == title_idx or idx in loc_idxs:
+                        continue
+                    iso = _te_parse_date(val)
+                    if iso:
+                        posted_iso = iso
+                        raw_ts = str(val).strip()
+                        break
+                jobs_map.setdefault(key, {
+                    "job_id": f"taleo_{zone}_{key}",
+                    "platform": "taleo",
+                    "company_name": company_name,
+                    "company_slug": zone,
+                    "title": title,
+                    "location": loc_str,
+                    "is_us": 1 if is_us_location(loc_str, extra_text=title) else 0,
+                    "apply_url": f"{section_url}/jobdetail.ftl?job={quote(key, safe='')}&lang=en",
+                    "department": "",
+                    "office": "",
+                    "employment_type": "",
+                    "posted_at": posted_iso,
+                    "updated_at": "",
+                    "raw_timestamp": raw_ts,
+                    "content": "",
+                    "extracted_at": now_iso,
+                })
+            page += 1
+        return 200, list(jobs_map.values())
+
+    # Legacy Taleo Enterprise pager (sections without portal number)
+    fields_m = _TE_LEGACY_FIELDS_RE.search(page_html)
+    inputs: Dict[str, str] = {}
+    for tag in _TE_INPUT_RE.findall(page_html):
+        nm = _TE_NAME_RE.search(tag)
+        vl = _TE_VALUE_RE.search(tag)
+        if nm and nm.group(1) not in inputs:
+            inputs[nm.group(1)] = html.unescape(vl.group(1)) if vl else ""
+    page_id = inputs.get("ftlpageid")
+    if fields_m and page_id:
+        field_names = tuple(_TE_QUOTED_RE.findall(fields_m.group(1)))
+        if field_names:
+            ajax_url = f"{section_url}/jobsearch.ajax"
+            ajax_headers = {"Origin": f"https://{host}", "Referer": search_url, "Accept-Encoding": "identity"}
+            jobs_map = {}
+            l_page = 1
+            l_page_count = 1
+            while l_page <= min(l_page_count, _TE_LEGACY_MAX_PAGES):
+                params = {
+                    "ftlpageid": page_id,
+                    "ftlinterfaceid": "requisitionListInterface",
+                    "ftlcompid": "rlPager",
+                    "jsfCmdId": "rlPager",
+                    "ftlcompclass": "PagerComponent",
+                    "ftlcallback": "ftlPager_processResponse",
+                    "ftlajaxid": f"ftlx{l_page}",
+                    "rlPager.currentPage": str(l_page),
+                    "dropListSize": str(_TE_LEGACY_PAGE_SIZE),
+                    "dropSortBy": "10",
+                    "lang": "en",
+                }
+                if inputs.get("csrftoken"):
+                    params["csrftoken"] = inputs["csrftoken"]
+                a_st, answer = await http.post_text(ajax_url, params=params, headers=ajax_headers, max_retries=1)
+                if a_st != 200 or not answer:
+                    break
+                parts = answer.split("!$!")
+                header = parts[1].split("!|!") if len(parts) == 4 else []
+                if header[:3] != ["requisitionListInterface", "rlPager", "listRequisition"]:
+                    break
+                pairs = parts[3].split("!|!")
+                state = dict(zip(pairs[::2], pairs[1::2]))
+                if state.get("ftlerrors") or state.get("rlPager.currentPage") != str(l_page):
+                    break
+                tot_s = state.get("listRequisition.nbElements") or ""
+                sz_s = state.get("listRequisition.size") or ""
+                if not tot_s.isdigit() or not sz_s.isdigit() or int(sz_s) <= 0:
+                    break
+                l_page_count = -(-int(tot_s) // int(sz_s))
+                vals = parts[2].split("!|!") if parts[2] else []
+                width = len(field_names)
+                if width == 0 or len(vals) % width:
+                    break
+                for i in range(0, len(vals), width):
+                    row_d: Dict[str, str] = {}
+                    for nm, vl in zip(field_names, vals[i:i + width]):
+                        row_d.setdefault(nm, vl)
+                    dec = lambda v: _te_text(_TE_ESCAPE_RE.sub(r"\1", unquote(v))) if v is not None else ""
+                    contest = dec(row_d.get("reqlistitem.contestnumber"))
+                    number = dec(row_d.get("reqlistitem.no"))
+                    key = contest or number
+                    title = dec(row_d.get("reqlistitem.title"))
+                    if not key or not title:
+                        continue
+                    loc_raw = dec(row_d.get("reqlistitem.basiclocations"))
+                    places = [p.strip() for p in loc_raw.split(",")]
+                    loc_str = ", ".join(dict.fromkeys(places)) if (loc_raw and all(_TE_PAGER_PLACE_RE.fullmatch(p) for p in places)) else loc_raw
+                    posted_raw = dec(row_d.get("reqlistitem.postingdate"))
+                    jobs_map.setdefault(key, {
+                        "job_id": f"taleo_{zone}_{key}",
+                        "platform": "taleo",
+                        "company_name": company_name,
+                        "company_slug": zone,
+                        "title": title,
+                        "location": loc_str,
+                        "is_us": 1 if is_us_location(loc_str, extra_text=title) else 0,
+                        "apply_url": f"{section_url}/jobdetail.ftl?job={quote(key, safe='')}&lang=en",
+                        "department": "",
+                        "office": "",
+                        "employment_type": "",
+                        "posted_at": _te_parse_date(posted_raw) if posted_raw else "",
+                        "updated_at": "",
+                        "raw_timestamp": posted_raw,
+                        "content": "",
+                        "extracted_at": now_iso,
+                    })
+                l_page += 1
+            if jobs_map:
+                return 200, list(jobs_map.values())
+
+    # Final SSR fallback (JSON-LD or titlelink anchors)
+    extracted = []
+    ld_jobs = extract_jsonld_job_postings(page_html)
     if ld_jobs:
         for j in ld_jobs:
-            title = j.get("title", "").strip()
+            title = (j.get("title") or "").strip()
             loc_obj = j.get("jobLocation", {}).get("address", {}) if isinstance(j.get("jobLocation"), dict) else {}
             loc = f"{loc_obj.get('addressLocality', '')}, {loc_obj.get('addressRegion', '')}".strip(", ")
             u = j.get("url") or ""
             jid = u.split("job=")[1].split("&")[0] if "job=" in u else str(hash(title))
             date_p = j.get("datePosted") or ""
             extracted.append({
-                "job_id": f"taleo_{slug}_{jid}",
+                "job_id": f"taleo_{zone}_{jid}",
                 "platform": "taleo",
                 "company_name": company_name,
-                "company_slug": slug,
+                "company_slug": zone,
                 "title": title,
                 "location": loc,
                 "is_us": 1 if is_us_location(loc, extra_text=title) else 0,
@@ -1686,7 +2544,7 @@ async def extract_taleo(http: AsyncHTTPClient, slug: str, full_content: bool) ->
             return 200, extracted
     matches = re.findall(
         r'<span class=[\"\']titlelink[\"\']>\s*<a[^>]*href=[\"\']([^\"\']*jobdetail\.ftl\?job=([^&\"\']+)[^\"\']*)[\"\']>([^<]+)</a>(?:.*?<span class=[\"\']location[\"\']>([^<]+))?',
-        html, re.DOTALL | re.I
+        page_html, re.DOTALL | re.I,
     )
     seen = set()
     for href, jid, title, loc in matches:
@@ -1695,12 +2553,12 @@ async def extract_taleo(http: AsyncHTTPClient, slug: str, full_content: bool) ->
         seen.add(jid)
         loc_str = (loc or "").strip()
         t_clean = title.strip()
-        apply_u = href if href.startswith("http") else f"https://{slug}.taleo.net/careersection/ex/{href}"
+        apply_u = href if href.startswith("http") else f"{section_url}/{href}"
         extracted.append({
-            "job_id": f"taleo_{slug}_{jid}",
+            "job_id": f"taleo_{zone}_{jid}",
             "platform": "taleo",
             "company_name": company_name,
-            "company_slug": slug,
+            "company_slug": zone,
             "title": t_clean,
             "location": loc_str,
             "is_us": 1 if is_us_location(loc_str, extra_text=t_clean) else 0,
@@ -2207,41 +3065,426 @@ async def extract_ukg(http: AsyncHTTPClient, slug_or_url: str, full_content: boo
     return 0, []
 
 
-async def extract_successfactors(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://career.successfactors.com/career?company={slug}"
-    status, html = await http.get_text(url)
-    if status != 200 or not html:
-        return status, []
-    company_name = slug.replace("-", " ").title()
-    extracted = []
+_SF_MAX_JOBS = 500
+_SF_MAX_BYTES = 4_000_000
+_SF_GOOGLE_NS = {"g": "http://base.google.com/ns/1.0"}
+_SF_TEMPLATE_TOKEN_RE = re.compile(r"\[\[([^\[\]]+)\]\]")
+_SF_INVALID_EMPTY_ELEMENT_RE = re.compile(r"<>\s*[^<]*?</>")
+_SF_TITLE_LOCATION_RE = re.compile(r"^(?P<title>.+?)\s*\((?P<loc>[^()]+)\)\s*$")
+_SF_EMPTY_LEGACY_VALUES = {"", "n/a", "na", "none", "not applicable"}
+_SF_ACCOUNT_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+_SF_DIRTY_SUBDOMAIN_RE = re.compile(r"^career\d+$", re.I)
+_SF_LEGACY_COUNTRIES = {
+    "australia", "brazil", "canada", "china", "denmark", "france", "germany", "india",
+    "ireland", "italy", "japan", "malaysia", "mexico", "netherlands", "poland", "romania",
+    "singapore", "south africa", "spain", "sweden", "switzerland", "taiwan", "thailand",
+    "united arab emirates", "united kingdom", "united states", "vietnam",
+}
+_SF_EMPLOYER_TAG_IGNORED = frozenset({
+    "careers.burckhardtcompression.com", "careers.faurecia.com", "careers.gpt.com.au",
+    "careers.irco.com", "careers.syensqo.com", "jobpostings.alberta.ca",
+    "jobs.aegeanair.com", "jobs.buschvacuum.com", "jobs.efw.aero", "jobs.galp.com",
+    "jobs.prezero.com", "jobs.scania.com", "jobs.vibrantm.com",
+    "jobsearch.createyourowncareer.com", "lavoraconnoi.finiper.it", "workforindiana.in.gov",
+})
+_SF_LEGACY_DESC_RE = re.compile(r'<div\b[^>]*\bclass="[^"]*\bjoqReqDescription\b[^>]*>', re.IGNORECASE)
+_SF_LEGACY_POSTED_RE = re.compile(r'\bid="postedOnFastDate"\s+value="(\d+)"')
+_SF_SITE_DESC_RE = re.compile(r'<(?P<tag>[a-z][a-z0-9]*)\b[^>]*\bitemprop="description"[^>]*>', re.IGNORECASE)
+
+
+def _sf_is_legacy_host(host: str) -> bool:
+    h = (host or "").lower().rstrip(".")
+    return h.endswith((".successfactors.com", ".successfactors.eu", ".sapsf.com", ".sapsf.eu", ".sapsf.cn"))
+
+
+def _sf_employer_name(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    v = value.strip()
+    return "" if (not v or _SF_ACCOUNT_ID_RE.fullmatch(v)) else v
+
+
+def _sf_split_title_loc(raw: str, legacy: bool = False) -> Tuple[str, str]:
+    m = _SF_TITLE_LOCATION_RE.match(raw)
+    if not m:
+        return raw, ""
+    inner = m.group("loc").strip()
+    if legacy:
+        parts = [p.strip() for p in inner.split(",")]
+        if len(parts) < 2:
+            return raw, ""
+        tail = parts[-1]
+        if (
+            tail.casefold() in _SF_LEGACY_COUNTRIES
+            or re.fullmatch(r"[A-Z]{3}", tail)
+            or (len(parts) >= 3 and re.fullmatch(r"[A-Z]{2}", parts[-2]) and re.fullmatch(r"[A-Z]{2}", tail))
+        ):
+            return m.group("title").strip(), inner
+        return raw, ""
+    if "," in inner or re.search(r"\b[A-Z]{2}\b", inner):
+        return m.group("title").strip(), inner
+    return raw, ""
+
+
+def _sf_legacy_field_empty(val: str) -> bool:
+    n = re.sub(r"\s+", " ", val).strip().casefold()
+    return n in _SF_EMPTY_LEGACY_VALUES or "not applicable" in n
+
+
+def _sf_legacy_location(item: ET.Element) -> str:
+    direct = (item.findtext("Location") or "").strip()
+    if direct and not _sf_legacy_field_empty(direct):
+        return html.unescape(direct)
+    generic: List[str] = []
+    specific: List[str] = []
+    cities: List[str] = []
+    states: List[str] = []
+    countries: List[str] = []
+    for child in item:
+        label = (child.findtext("label") or "").strip()
+        val = (child.findtext("value") or "").strip()
+        if not label or not val or _sf_legacy_field_empty(val):
+            continue
+        norm = re.sub(r"[^a-z]+", " ", label.casefold()).strip()
+        if "additional" in norm:
+            continue
+        if norm == "location":
+            generic.append(val)
+        elif "location" in norm:
+            specific.append(val)
+        elif "city" in norm or "town" in norm:
+            cities.append(val)
+        elif "state" in norm or "province" in norm:
+            states.append(val)
+        elif "country" in norm or norm == "region":
+            countries.append(val)
+    if specific:
+        return html.unescape(specific[0])
+    if generic and "," in generic[0]:
+        return html.unescape(generic[0])
+    comps: List[str] = []
+    seen_c: set = set()
+    for v in (*cities, *states, *countries, *generic):
+        if v.casefold() not in seen_c:
+            comps.append(v)
+            seen_c.add(v.casefold())
+    return html.unescape(", ".join(comps)) if comps else ""
+
+
+def _sf_legacy_department(item: ET.Element) -> str:
+    for tag in ("Department", "Division"):
+        d = (item.findtext(tag) or "").strip()
+        if d and not _sf_legacy_field_empty(d):
+            return html.unescape(d)
+    for child in item:
+        label = (child.findtext("label") or "").strip()
+        val = (child.findtext("value") or "").strip()
+        if label and val and not _sf_legacy_field_empty(val):
+            norm = re.sub(r"[^a-z]+", " ", label.casefold()).strip()
+            if norm in ("department", "job function", "function"):
+                return html.unescape(val)
+    return ""
+
+
+def _sf_parse_pubdate(raw: Optional[str]) -> str:
+    if not raw or not raw.strip():
+        return ""
+    try:
+        dt = email.utils.parsedate_to_datetime(raw.strip())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except Exception:
+        return parse_to_iso(raw)
+
+
+def _sf_parse_java_date(raw: Optional[str]) -> str:
+    parts = (raw or "").strip().split()
+    if len(parts) == 6 and parts[4] in ("UTC", "GMT"):
+        try:
+            dt = datetime.strptime(f"{parts[1]} {parts[2]} {parts[5]} {parts[3]}", "%b %d %Y %H:%M:%S").replace(tzinfo=timezone.utc)
+            return dt.isoformat()
+        except ValueError:
+            pass
+    return ""
+
+
+def _sf_extract_element_inner(page_html: str, start_re: re.Pattern) -> str:
+    opening = start_re.search(page_html)
+    if opening is None:
+        return ""
+    tag_name = opening.groupdict().get("tag", "div")
+    tags = re.compile(rf"<(/?){tag_name}\b[^>]*>", re.IGNORECASE)
+    depth = 1
+    for t in tags.finditer(page_html, opening.end()):
+        if t.group(1):
+            depth -= 1
+            if depth == 0:
+                return page_html[opening.end():t.start()]
+        elif not t.group(0).endswith("/>"):
+            depth += 1
+    return ""
+
+
+def _sf_parse_legacy_xml(xml_text: str, host: str, company_id: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        sanitized = _SF_INVALID_EMPTY_ELEMENT_RE.sub("", xml_text)
+        try:
+            root = ET.fromstring(sanitized)
+        except ET.ParseError:
+            return (404 if "sysmsg error" in xml_text else 0), []
+    if root.tag != "Job-Listing":
+        return (404 if "sysmsg error" in xml_text else 0), []
+
+    df_votes = mf_votes = 0
+    for val in root.iterfind("./Job/Posted-Date"):
+        parts = (val.text or "").strip().split("/")
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            a, b = int(parts[0]), int(parts[1])
+            if a > 12 >= b:
+                df_votes += 1
+            elif b > 12 >= a:
+                mf_votes += 1
+    slash_fmt = "%d/%m/%Y" if df_votes > mf_votes else "%m/%d/%Y"
+
     now_iso = datetime.now(timezone.utc).isoformat()
-    ld_jobs = extract_jsonld_job_postings(html)
-    for j in ld_jobs:
-        title = j.get("title", "").strip()
-        loc_obj = j.get("jobLocation", {}).get("address", {}) if isinstance(j.get("jobLocation"), dict) else {}
-        loc = f"{loc_obj.get('addressLocality', '')}, {loc_obj.get('addressRegion', '')}".strip(", ")
-        u = j.get("url") or url
-        jid = u.split("career_job_req_id=")[1].split("&")[0] if "career_job_req_id=" in u else str(hash(title))
-        date_p = j.get("datePosted") or ""
+    extracted: List[Dict[str, Any]] = []
+    seen: set = set()
+    for item in root.findall("./Job"):
+        if len(extracted) >= _SF_MAX_JOBS:
+            break
+        req_id = (item.findtext("ReqId") or "").strip()
+        title_raw = (item.findtext("JobTitle") or "").strip()
+        if not req_id or not title_raw or req_id in seen:
+            continue
+        seen.add(req_id)
+        title, t_loc = _sf_split_title_loc(html.unescape(title_raw), legacy=True)
+        loc_str = _sf_legacy_location(item) or t_loc
+        posted_raw = (item.findtext("Posted-Date") or "").strip()
+        posted_iso = ""
+        for fmt in (slash_fmt, "%Y-%m-%d"):
+            try:
+                posted_iso = datetime.strptime(posted_raw, fmt).replace(tzinfo=timezone.utc).isoformat()
+                break
+            except ValueError:
+                continue
+        desc = ""
+        if full_content:
+            repls: Dict[str, str] = {"id": req_id}
+            for child in item:
+                v = (child.text or "").strip() or (child.findtext("value") or "").strip()
+                if v:
+                    repls[child.tag] = v
+            raw_d = item.findtext("Job-Description") or ""
+            rendered = _SF_TEMPLATE_TOKEN_RE.sub(lambda m: repls.get(m.group(1), ""), raw_d)
+            desc = clean_html(rendered)
+        apply_u = f"https://{host}/sfcareer/jobreqcareer?{urlencode({'jobId': req_id, 'company': company_id})}"
         extracted.append({
-            "job_id": f"successfactors_{slug}_{jid}",
+            "job_id": f"successfactors_{company_id}_{req_id}",
             "platform": "successfactors",
-            "company_name": company_name,
-            "company_slug": slug,
+            "company_name": company_id,
+            "company_slug": company_id,
             "title": title,
-            "location": loc,
-            "is_us": 1 if is_us_location(loc, extra_text=title) else 0,
-            "apply_url": u,
-            "department": "",
+            "location": loc_str,
+            "is_us": 1 if is_us_location(loc_str, extra_text=title) else 0,
+            "apply_url": apply_u,
+            "department": _sf_legacy_department(item),
             "office": "",
-            "employment_type": j.get("employmentType") or "",
-            "posted_at": parse_to_iso(date_p),
+            "employment_type": "",
+            "posted_at": posted_iso,
             "updated_at": "",
-            "raw_timestamp": str(date_p),
-            "content": clean_html(j.get("description", "")) if full_content else "",
+            "raw_timestamp": posted_raw,
+            "content": desc,
             "extracted_at": now_iso,
         })
     return 200, extracted
+
+
+def _sf_parse_rss_xml(xml_text: str, host: str, slug_label: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    """Incremental streaming parse of SuccessFactors RSS /sitemal.xml; tolerates truncated tail at max_bytes."""
+    employer_tagged = host.lower() not in _SF_EMPLOYER_TAG_IGNORED
+    channel_title = ""
+    open_els: List[ET.Element] = []
+    root_tag: Optional[str] = None
+    has_channel = False
+    untitled: List[Dict[str, Any]] = []
+    extracted: List[Dict[str, Any]] = []
+    seen: set = set()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    parser = ET.XMLPullParser(events=("start", "end"))
+
+    def _consume_events() -> bool:
+        nonlocal root_tag, has_channel, channel_title
+        for ev, el in parser.read_events():
+            if ev == "start":
+                if root_tag is None:
+                    root_tag = el.tag
+                    if root_tag.startswith("{http://www.workday.com/"):
+                        return True
+                if el.tag == "channel":
+                    has_channel = True
+                open_els.append(el)
+                continue
+            if not open_els:
+                continue
+            open_els.pop()
+            parent = open_els[-1] if open_els else None
+            if el.tag == "title" and not channel_title and parent is not None and parent.tag == "channel":
+                channel_title = (el.text or "").strip()
+                continue
+            if el.tag != "item":
+                continue
+            link = (el.findtext("link") or "").strip()
+            if not link:
+                if parent is not None:
+                    parent.remove(el)
+                continue
+            gid = (el.findtext("g:id", namespaces=_SF_GOOGLE_NS) or "").strip()
+            if not gid:
+                tail = link.rstrip("/").rsplit("/", 1)[-1]
+                gid = re.split(r"[?&#]", tail, maxsplit=1)[0] or (el.findtext("guid") or link).strip()
+            if gid in seen:
+                if parent is not None:
+                    parent.remove(el)
+                continue
+            seen.add(gid)
+            title_raw = (el.findtext("title") or "").strip() or "Untitled"
+            title, t_loc = _sf_split_title_loc(title_raw, legacy=False)
+            g_loc = (el.findtext("g:location", namespaces=_SF_GOOGLE_NS) or "").strip()
+            loc_str = t_loc or g_loc
+            pub_raw = (el.findtext("pubDate") or "").strip()
+            posted_iso = _sf_parse_pubdate(pub_raw)
+            if not posted_iso:
+                for ptag in ("postDate", "publishedDate", "pubdate", "date"):
+                    v = (el.findtext(ptag) or "").strip()
+                    if v:
+                        posted_iso = _sf_parse_pubdate(v)
+                        if posted_iso:
+                            pub_raw = v
+                            break
+            g_emp = _sf_employer_name(el.findtext("g:employer", namespaces=_SF_GOOGLE_NS)) if employer_tagged else ""
+            comp = g_emp or channel_title or slug_label
+            dept = (el.findtext("g:job_function", namespaces=_SF_GOOGLE_NS) or "").strip()
+            emp_type = (
+                (el.findtext("g:job_type", namespaces=_SF_GOOGLE_NS) or "").strip()
+                or (el.findtext("g:employment_type", namespaces=_SF_GOOGLE_NS) or "").strip()
+            )
+            desc = clean_html(el.findtext("description") or "") if full_content else ""
+            rec = {
+                "job_id": f"successfactors_{slug_label}_{gid}",
+                "platform": "successfactors",
+                "company_name": comp,
+                "company_slug": slug_label,
+                "title": title,
+                "location": loc_str,
+                "is_us": 1 if is_us_location(loc_str, extra_text=title) else 0,
+                "apply_url": link,
+                "department": dept,
+                "office": "",
+                "employment_type": emp_type,
+                "posted_at": posted_iso,
+                "updated_at": "",
+                "raw_timestamp": pub_raw,
+                "content": desc,
+                "extracted_at": now_iso,
+            }
+            extracted.append(rec)
+            if not g_emp and not channel_title:
+                untitled.append(rec)
+            if parent is not None:
+                parent.remove(el)
+            if len(extracted) >= _SF_MAX_JOBS:
+                return True
+        return False
+
+    try:
+        for start in range(0, len(xml_text), 65536):
+            parser.feed(xml_text[start:start + 65536])
+            if _consume_events():
+                break
+        else:
+            parser.close()
+            _consume_events()
+    except ET.ParseError:
+        # Bounded feed may end mid-tag; keep all complete items parsed so far.
+        if not extracted:
+            return 0, []
+
+    if root_tag and root_tag.lower() != "rss" and not has_channel and not extracted:
+        return 404, []
+    if channel_title:
+        for rec in untitled:
+            rec["company_name"] = channel_title
+    return 200, extracted
+
+
+async def extract_successfactors(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    raw_slug = (slug or "").strip()
+    if not raw_slug or _SF_DIRTY_SUBDOMAIN_RE.match(raw_slug):
+        return 404, []
+
+    rss_headers = {"Accept": "application/rss+xml, application/xml, text/xml;q=0.9,*/*;q=0.8"}
+    parsed = urlparse(raw_slug if raw_slug.startswith(("http://", "https://")) else "")
+    query = parse_qs(parsed.query)
+    company_vals = query.get("company")
+    if parsed.scheme in ("http", "https") and parsed.hostname and _sf_is_legacy_host(parsed.hostname) and company_vals and company_vals[0].strip():
+        cid = company_vals[0].strip()
+        if _SF_DIRTY_SUBDOMAIN_RE.match(cid):
+            return 404, []
+        lq: Dict[str, str] = {"company": cid, "career_ns": "job_listing_summary", "resultType": "XML"}
+        loc_vals = query.get("rcm_site_locale")
+        if loc_vals and loc_vals[0].strip():
+            lq["rcm_site_locale"] = loc_vals[0].strip()
+        feed_url = urlunparse(("https", parsed.hostname, "/career", "", urlencode(lq), ""))
+        st, body, _ = await http.get_text_capped(feed_url, headers=rss_headers, max_bytes=_SF_MAX_BYTES, follow_redirects=True)
+        if st != 200 or not body:
+            return st, []
+        return _sf_parse_legacy_xml(body, parsed.hostname, cid, full_content)
+
+    # Recruiting Marketing /sitemal.xml (canonical path includes typo)
+    if raw_slug.startswith(("http://", "https://")):
+        p = urlparse(raw_slug)
+        base_path = p.path.rstrip("/")
+        if base_path.lower().endswith("/sitemal.xml"):
+            feed_url = urlunparse((p.scheme, p.netloc, base_path, "", "", ""))
+        else:
+            feed_url = urlunparse((p.scheme, p.netloc, f"{base_path}/sitemal.xml", "", "", ""))
+        slug_label = (p.hostname or raw_slug).lower()
+    elif "." in raw_slug:
+        feed_url = f"https://{raw_slug.rstrip('/')}/sitemal.xml"
+        slug_label = raw_slug.split("/", 1)[0].lower()
+    else:
+        feed_url = f"https://job.{raw_slug}.com/sitemal.xml"
+        slug_label = raw_slug
+
+    cur_url = feed_url
+    status = 0
+    for _ in range(6):
+        st, body, rh = await http.get_text_capped(cur_url, headers=rss_headers, max_bytes=_SF_MAX_BYTES, follow_redirects=False)
+        status = st
+        if st == 410:
+            return 404, []
+        if st in (301, 302, 303, 307, 308):
+            target = urljoin(cur_url, rh.get("location", ""))
+            if not target or not urlparse(target).path.lower().endswith("/sitemal.xml"):
+                return 404, []
+            cur_url = target
+            continue
+        if st == 200 and body:
+            host = urlparse(cur_url).hostname or slug_label
+            return _sf_parse_rss_xml(body, host, slug_label, full_content)
+        break
+
+    # Fallback for bare company IDs on legacy career4 XML feed
+    if "." not in raw_slug and not raw_slug.startswith(("http://", "https://")):
+        legacy_url = f"https://career4.successfactors.com/career?{urlencode({'company': raw_slug, 'career_ns': 'job_listing_summary', 'resultType': 'XML'})}"
+        l_st, l_body, _ = await http.get_text_capped(legacy_url, headers=rss_headers, max_bytes=_SF_MAX_BYTES, follow_redirects=True)
+        if l_st == 200 and l_body and "<Job-Listing" in l_body:
+            return _sf_parse_legacy_xml(l_body, "career4.successfactors.com", raw_slug, full_content)
+
+    return status, []
 
 
 async def extract_workday(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
@@ -2335,7 +3578,6 @@ async def extract_adp(http: AsyncHTTPClient, slug_or_url: str, full_content: boo
     cid = raw
     ccid = None
     if "cid=" in raw:
-        from urllib.parse import urlparse, parse_qs
         qs = parse_qs(urlparse(raw).query)
         cid = qs.get("cid", [raw])[0]
         ccid = qs.get("ccId", [None])[0]
@@ -2872,13 +4114,72 @@ async def fetch_jd_content_on_demand(
                     if len(desc) > 50:
                         return html.unescape(desc), meta
 
+        if "jobs.gem.com/" in url:
+            m_gm = re.search(r"jobs\.gem\.com/([^/?#]+)/([^/?#]+)", url)
+            if m_gm:
+                payload = [{
+                    "operationName": "ExternalJobPostingQuery",
+                    "variables": {"boardId": m_gm.group(1), "extId": m_gm.group(2)},
+                    "query": _GEM_DETAIL_QUERY,
+                }]
+                st, results = await http.post_json(
+                    _GEM_GRAPHQL_URL, payload,
+                    headers={"Origin": _GEM_BASE_URL, "Referer": url}, max_retries=1,
+                )
+                if st == 200 and isinstance(results, list) and results and isinstance(results[0], dict):
+                    detail = (results[0].get("data") or {}).get("oatsExternalJobPosting")
+                    if isinstance(detail, dict):
+                        for key in ("firstPublishedTsSec", "startDateTs"):
+                            iso = _gem_epoch_sec_to_iso(detail.get(key))
+                            if iso:
+                                meta["posted_at"] = iso
+                                break
+                        comp_html = detail.get("compensationHtml") or ""
+                        if isinstance(comp_html, str) and comp_html.strip():
+                            meta["salary"] = clean_html(comp_html)[:500]
+                        d_job = detail.get("job") if isinstance(detail.get("job"), dict) else {}
+                        if d_job.get("employmentType"):
+                            meta["employment_type"] = _GEM_EMP_MAP.get(str(d_job["employmentType"]).upper(), str(d_job["employmentType"]))
+                        if d_job.get("locationType"):
+                            meta["work_mode"] = str(d_job["locationType"])
+                        desc_html = detail.get("descriptionHtml") or ""
+                        if len(desc_html) > 50:
+                            return html.unescape(desc_html), meta
+
         fetch_url = url
         if "icims.com/" in fetch_url and "in_iframe=1" not in fetch_url:
             fetch_url = fetch_url + ("&" if "?" in fetch_url else "?") + "in_iframe=1"
 
-        st, html_text = await http.get_text(fetch_url)
+        req_hdrs = {"Accept-Encoding": "identity"} if "taleo.net/" in fetch_url else None
+        st, html_text = await http.get_text(fetch_url, headers=req_hdrs)
         if st != 200 or not html_text:
             return "", meta
+
+        if "taleo.net/" in fetch_url and "tbe.taleo.net" not in fetch_url:
+            te_desc = _te_extract_description(html_text)
+            if len(te_desc) > 50:
+                return te_desc, meta
+
+        if "sfcareer/jobreqcareer" in fetch_url or "joqReqDescription" in html_text:
+            leg_d = _sf_extract_element_inner(html_text, _SF_LEGACY_DESC_RE)
+            m_pd = _SF_LEGACY_POSTED_RE.search(html_text)
+            if m_pd:
+                try:
+                    meta["posted_at"] = datetime.fromtimestamp(int(m_pd.group(1)) / 1000.0, tz=timezone.utc).isoformat()
+                except Exception:
+                    pass
+            if len(leg_d) > 50:
+                return html.unescape(leg_d), meta
+
+        if "jobDisplayShell" in html_text and 'itemprop="description"' in html_text:
+            rmk_d = _sf_extract_element_inner(html_text, _SF_SITE_DESC_RE)
+            m_dp = re.search(r'<meta\b(?=[^>]*\bitemprop="datePosted")[^>]*\bcontent="([^"]*)"', html_text, re.IGNORECASE)
+            if m_dp:
+                ts = _sf_parse_java_date(html.unescape(m_dp.group(1)))
+                if ts:
+                    meta["posted_at"] = ts
+            if len(rmk_d) > 50:
+                return html.unescape(rmk_d), meta
 
         if "CandidateOpportunityDetail" in html_text:
             m_ukg = re.search(r"new\s+US\.Opportunity\.CandidateOpportunityDetail\((.*?)\);", html_text, re.DOTALL)
@@ -2933,9 +4234,28 @@ async def fetch_jd_content_on_demand(
                                     break
                         if data.get("@type") == "JobPosting":
                             desc = data.get("description") or ""
-                            ts = parse_to_iso(data.get("datePosted") or "")
+                            raw_dp = str(data.get("datePosted") or "").strip()
+                            ts = parse_to_iso(re.sub(r"\.\d+$", "", raw_dp)) if raw_dp else ""
                             if ts:
                                 meta["posted_at"] = ts
+                            if data.get("employmentType"):
+                                emp_v = data["employmentType"]
+                                meta["employment_type"] = str(emp_v[0] if isinstance(emp_v, list) and emp_v else emp_v)
+                            jloc = data.get("jobLocation")
+                            cands = jloc if isinstance(jloc, list) else [jloc]
+                            for c in cands:
+                                addr = c.get("address") if isinstance(c, dict) and isinstance(c.get("address"), dict) else None
+                                if addr:
+                                    lparts = []
+                                    for k in ("addressLocality", "addressRegion", "addressCountry"):
+                                        lv = addr.get(k)
+                                        if isinstance(lv, dict):
+                                            lv = lv.get("name")
+                                        if isinstance(lv, str) and lv.strip():
+                                            lparts.append(lv.strip())
+                                    if lparts:
+                                        meta["location"] = ", ".join(lparts)
+                                        break
                             bs = data.get("baseSalary")
                             if isinstance(bs, dict) and isinstance(bs.get("value"), dict):
                                 val = bs["value"]
@@ -2954,6 +4274,28 @@ async def fetch_jd_content_on_demand(
             soup = BeautifulSoup(html_text[:160000], "html.parser")
             for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
                 tag.decompose()
+            if "tbe.taleo.net" in fetch_url:
+                box = soup.select_one(".well.oracletaleocwsv2-job-description")
+                if box is not None and not meta.get("location"):
+                    lbl = None
+                    for el in box.descendants:
+                        name = getattr(el, "name", None)
+                        if name == "span" and "small" in (el.get("class") or []):
+                            lbl = el.get_text(strip=True).rstrip(":").lower()
+                        elif name == "strong" and lbl:
+                            if lbl in ("location", "job location", "work location", "location search", "localisation", "lieu"):
+                                val = el.get_text(strip=True)
+                                if val:
+                                    meta["location"] = val
+                                    break
+                            lbl = None
+                col = soup.select_one(".col-md-8")
+                if col is not None:
+                    for nav_bar in col.select(".oracletaleocwsv2-button-navigation"):
+                        nav_bar.decompose()
+                    tbody = col.get_text(separator="\n", strip=True)
+                    if len(tbody) > 100:
+                        return tbody, meta
             icims_node = soup.select_one(".iCIMS_JobContent, .iCIMS_MainWrapper")
             if icims_node is not None:
                 ibody = icims_node.get_text(separator="\n", strip=True)
@@ -3432,7 +4774,7 @@ def load_companies(input_path: str, default_platform: str) -> List[Tuple[str, st
                 board_url = (row.get("board_url") or "").strip()
                 if ats == "workday" and board_url:
                     slug = board_url
-                if ats in ("adp", "ukg", "dayforce") and board_url:
+                if ats in ("adp", "ukg", "dayforce", "icims", "successfactors", "sapsuccessfactor", "sapsuccessfactors", "taleo", "oracletaleo") and board_url:
                     slug = board_url
                 if slug:
                     pairs.append((ats, slug))
@@ -3610,6 +4952,8 @@ async def run_extractor(
                             for mk in ("education", "employment_type", "work_mode", "department", "location", "salary"):
                                 if extra_meta.get(mk) and not job_item.get(mk):
                                     job_item[mk] = extra_meta[mk]
+                                    if mk == "location":
+                                        job_item["is_us"] = 1 if is_us_location(extra_meta[mk], extra_text=job_item.get("title") or "") else 0
                             if extra_meta.get("salary_min") and not job_item.get("salary_min"):
                                 job_item["salary_min"] = extra_meta["salary_min"]
                                 job_item["salary_max"] = extra_meta["salary_max"]
