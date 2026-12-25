@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Unified Job Description Enrichment Engine (jd-v12, Zero-Fabrication).
+Unified Job Description Enrichment Engine (jd-v13, Zero-Fabrication).
 
 Used by:
   - extract_live_jobs.py (inline enrichment during scraping)
@@ -216,7 +216,7 @@ def enrich_record(
             board_fields.setdefault(key, value)
     compact_ext: dict[str, Any] = {"version": EXTRACTION_VERSION}
 
-    # 1. Main JD extraction engine (jd-v12)
+    # 1. Main JD extraction engine (jd-v13)
     if desc or sidebar_comp or board_fields or any(raw.get(k) for k in ("salary", "baseSalary", "salaryRange")):
         try:
             eng = extract_job({

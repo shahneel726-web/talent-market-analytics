@@ -30,6 +30,7 @@ import asyncio
 import argparse
 import sqlite3
 import html
+import html as html_lib  # for functions whose parameter is named `html`
 import re
 import time
 import random
@@ -1960,26 +1961,96 @@ def format_location_string(loc_val: Any, is_remote: bool = False) -> str:
     return str(loc_val).strip()
 
 
+# The type is an attribute value, so its "+" may be written as a character reference (ld&#x2B;json).
+_LD_SCRIPT_RE = re.compile(
+    r"""<script\b[^>]*\stype\s*=\s*["']application/ld(?:\+|&#x2B;|&#43;|&plus;)json["'][^>]*>(.*?)</script\s*>""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_job_posting(item: Any) -> bool:
+    kind = item.get("@type") if isinstance(item, dict) else None
+    kinds = kind if isinstance(kind, list) else [kind]
+    return any(isinstance(k, str) and k.lower() == "jobposting" for k in kinds)
+
+
 def extract_jsonld_job_postings(html: str) -> List[Dict[str, Any]]:
     """Helper to extract schema.org JobPosting objects from HTML script tags."""
-    jobs = []
+    jobs: List[Dict[str, Any]] = []
     if not html:
         return jobs
-    scripts = re.findall(r'<script[^>]*type=[\"\']application/ld\+json[\"\'][^>]*>(.*?)</script>', html, re.DOTALL | re.I)
-    for s in scripts:
-        try:
-            parsed = json.loads(s.strip())
-            items = parsed if isinstance(parsed, list) else [parsed]
-            for item in items:
-                if isinstance(item, dict) and item.get("@type") in ("JobPosting", "jobPosting"):
-                    jobs.append(item)
-                elif isinstance(item, dict) and "@graph" in item:
-                    for g in item["@graph"]:
-                        if isinstance(g, dict) and g.get("@type") in ("JobPosting", "jobPosting"):
-                            jobs.append(g)
-        except Exception:
-            pass
+    for block in _LD_SCRIPT_RE.findall(html):
+        parsed = None
+        # strict=False: some templates leave raw line breaks inside strings (Paradox);
+        # others entity-encode the JSON quotes (&quot;).
+        for text in (block.strip(), html_lib.unescape(block.strip())):
+            try:
+                parsed = json.loads(text, strict=False)
+                break
+            except ValueError:
+                continue
+        if parsed is None:
+            continue
+        pending = list(parsed) if isinstance(parsed, list) else [parsed]
+        while pending:
+            item = pending.pop(0)
+            if not isinstance(item, dict):
+                continue
+            if _is_job_posting(item):
+                jobs.append(item)
+            elif isinstance(item.get("@graph"), list):
+                pending.extend(item["@graph"])
     return jobs
+
+
+def _jsonld_base_salary(bs: Any) -> Optional[Dict[str, Any]]:
+    """Pay from a JobPosting baseSalary, or None. Amounts may sit in the nested
+    QuantitativeValue or on the salary itself; numbers may arrive as text. The
+    currency is the posting's own code, never assumed (no default to USD)."""
+    if not isinstance(bs, dict):
+        return None
+    inner = bs.get("value")
+    holder = bs
+    unit = bs.get("unitText")
+    if isinstance(inner, dict):
+        unit = inner.get("unitText") or unit
+        if any(inner.get(k) is not None for k in ("minValue", "maxValue", "value")):
+            holder = inner
+    elif inner is not None:
+        holder = {"value": inner}
+
+    def num(v: Any) -> Optional[float]:
+        if isinstance(v, bool) or v is None:
+            return None
+        if isinstance(v, str):
+            t = v.strip()
+            if not re.fullmatch(r"\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?", t):
+                return None
+            v = t.replace(",", "")
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        if f != f or f in (float("inf"), float("-inf")):
+            return None
+        return int(f) if f.is_integer() else f
+
+    low, high = num(holder.get("minValue")), num(holder.get("maxValue"))
+    if low is None and high is None:
+        low = high = num(holder.get("value"))
+    if low is None and high is None:
+        return None
+    if (low is not None and low <= 0) or (high is not None and high <= 0) or (low is not None and high is not None and low > high):
+        return None
+    cur = bs.get("currency")
+    cur = cur.strip().upper() if isinstance(cur, str) and re.fullmatch(r"\s*[A-Za-z]{3}\s*", cur) else None
+    period = None
+    ut = str(unit or "").lower()
+    for k_u, v_u in (("hour", "hour"), ("year", "year"), ("annual", "year"), ("month", "month"), ("week", "week"), ("day", "day")):
+        if k_u in ut:
+            period = v_u
+            break
+    return {"min": low, "max": high, "currency": cur, "period": period}
 
 
 _GEM_BASE_URL = "https://jobs.gem.com"
@@ -2480,20 +2551,13 @@ async def extract_jobvite(http: AsyncHTTPClient, slug: str, full_content: bool) 
                 if lp_list and (not rec["location"] or _JV_GENERIC_LOC_RE.match(rec["location"])):
                     rec["location"] = "; ".join(dict.fromkeys(lp_list))
                     rec["is_us"] = 1 if _is_us_job(rec["location"], extra_text=rec["title"]) else 0
-                bs = ld.get("baseSalary")
-                if isinstance(bs, dict) and isinstance(bs.get("value"), dict):
-                    v = bs["value"]
-                    pmin = v.get("minValue") or v.get("value")
-                    pmax = v.get("maxValue") or v.get("value")
-                    if pmin is not None or pmax is not None:
-                        rec["salary_min"] = pmin
-                        rec["salary_max"] = pmax
-                        rec["salary_currency"] = str(bs.get("currency") or "USD").upper()
-                        ut = str(v.get("unitText") or "").lower()
-                        for k_u, v_u in (("hour", "hour"), ("year", "year"), ("annual", "year"), ("month", "month"), ("week", "week"), ("day", "day")):
-                            if k_u in ut:
-                                rec["salary_period"] = v_u
-                                break
+                pay = _jsonld_base_salary(ld.get("baseSalary"))
+                if pay:
+                    rec["salary_min"], rec["salary_max"] = pay["min"], pay["max"]
+                    if pay["currency"]:
+                        rec["salary_currency"] = pay["currency"]
+                    if pay["period"]:
+                        rec["salary_period"] = pay["period"]
                 break
 
         await asyncio.gather(*(_jv_enrich(r) for r in extracted[:50]), return_exceptions=True)
@@ -3610,20 +3674,13 @@ def _paycom_apply_detail(rec: Dict[str, Any], payload: Any) -> None:
             if not rec.get("employment_type") and gj.get("employmentType"):
                 ev = gj["employmentType"]
                 rec["employment_type"] = str(ev[0] if isinstance(ev, list) and ev else ev)
-            bs = gj.get("baseSalary")
-            if isinstance(bs, dict) and isinstance(bs.get("value"), dict):
-                v = bs["value"]
-                pmin = v.get("minValue") or v.get("value")
-                pmax = v.get("maxValue") or v.get("value")
-                if pmin is not None or pmax is not None:
-                    rec["salary_min"] = pmin
-                    rec["salary_max"] = pmax
-                    rec["salary_currency"] = str(bs.get("currency") or "USD").upper()
-                    ut = str(v.get("unitText") or "").lower()
-                    for ku, vu in (("hour", "hour"), ("year", "year"), ("annual", "year"), ("month", "month"), ("week", "week"), ("day", "day")):
-                        if ku in ut:
-                            rec["salary_period"] = vu
-                            break
+            pay = _jsonld_base_salary(gj.get("baseSalary"))
+            if pay:
+                rec["salary_min"], rec["salary_max"] = pay["min"], pay["max"]
+                if pay["currency"]:
+                    rec["salary_currency"] = pay["currency"]
+                if pay["period"]:
+                    rec["salary_period"] = pay["period"]
             jloc = gj.get("jobLocation")
             cc = ""
             for jl in (jloc if isinstance(jloc, list) else [jloc]):
@@ -5278,7 +5335,7 @@ async def extract_adp(http: AsyncHTTPClient, slug_or_url: str, full_content: boo
                 rec["salary_min"] = min_val
             if max_val is not None:
                 rec["salary_max"] = max_val
-            rec["salary_currency"] = curr or "USD"
+            rec["salary_currency"] = curr or None  # no currency: the engine reads it from the job's country
             if sal_period:
                 rec["salary_period"] = sal_period
             if sal_summary:
@@ -6582,7 +6639,7 @@ async def fetch_jd_content_on_demand(
                     if data.get("salary_from") or data.get("salary_to"):
                         meta["salary_min"] = data.get("salary_from")
                         meta["salary_max"] = data.get("salary_to")
-                        meta["salary_currency"] = data.get("salary_currency_iso_code") or "USD"
+                        meta["salary_currency"] = data.get("salary_currency_iso_code") or None
                         per = _norm_unit(data.get("salary_frequency"))
                         if per:
                             meta["salary_period"] = per
@@ -6626,7 +6683,7 @@ async def fetch_jd_content_on_demand(
                             if lo is not None or hi is not None:
                                 meta["salary_min"] = lo
                                 meta["salary_max"] = hi
-                                meta["salary_currency"] = str(pr0.get("currency") or "USD").upper()
+                                meta["salary_currency"] = str(pr0["currency"]).upper() if pr0.get("currency") else None
                                 per = _norm_unit(pr0.get("frequency") or pr0.get("interval"))
                                 if per:
                                     meta["salary_period"] = per
@@ -6742,12 +6799,12 @@ async def fetch_jd_content_on_demand(
                     if u_data.get("CompensationAnnualMinimum") or u_data.get("CompensationAnnualMaximum"):
                         meta["salary_min"] = u_data.get("CompensationAnnualMinimum")
                         meta["salary_max"] = u_data.get("CompensationAnnualMaximum")
-                        meta["salary_currency"] = u_data.get("CompensationCurrencyCode") or "USD"
+                        meta["salary_currency"] = u_data.get("CompensationCurrencyCode") or None
                         meta["salary_period"] = "year"
                     elif u_data.get("CompensationHourlyMinimum") or u_data.get("CompensationHourlyMaximum"):
                         meta["salary_min"] = u_data.get("CompensationHourlyMinimum")
                         meta["salary_max"] = u_data.get("CompensationHourlyMaximum")
-                        meta["salary_currency"] = u_data.get("CompensationCurrencyCode") or "USD"
+                        meta["salary_currency"] = u_data.get("CompensationCurrencyCode") or None
                         meta["salary_period"] = "hour"
                     elif isinstance(u_data.get("PayRange"), dict):
                         pr = u_data["PayRange"]
@@ -6755,7 +6812,7 @@ async def fetch_jd_content_on_demand(
                         if pmin is not None or pmax is not None:
                             meta["salary_min"] = pmin
                             meta["salary_max"] = pmax
-                            meta["salary_currency"] = u_data.get("PayRangeCurrencyCode") or u_data.get("CompensationCurrencyCode") or "USD"
+                            meta["salary_currency"] = u_data.get("PayRangeCurrencyCode") or u_data.get("CompensationCurrencyCode") or None
                     elif isinstance(u_data.get("PayRange"), str) and u_data["PayRange"].strip():
                         meta["salary"] = u_data["PayRange"].strip()
                     if len(desc) > 50:
@@ -6856,15 +6913,13 @@ async def fetch_jd_content_on_demand(
                                     if lparts:
                                         meta["location"] = ", ".join(lparts)
                                         break
-                            bs = data.get("baseSalary")
-                            if isinstance(bs, dict) and isinstance(bs.get("value"), dict):
-                                val = bs["value"]
-                                meta["salary_min"] = val.get("minValue")
-                                meta["salary_max"] = val.get("maxValue")
-                                meta["salary_currency"] = bs.get("currency", "USD")
-                                per = _norm_unit(val.get("unitText"))
-                                if per:
-                                    meta["salary_period"] = per
+                            pay = _jsonld_base_salary(data.get("baseSalary"))
+                            if pay:
+                                meta["salary_min"], meta["salary_max"] = pay["min"], pay["max"]
+                                if pay["currency"]:
+                                    meta["salary_currency"] = pay["currency"]
+                                if pay["period"]:
+                                    meta["salary_period"] = pay["period"]
                             if len(desc) > 50:
                                 return html.unescape(desc), meta
                 except Exception:
@@ -6927,7 +6982,7 @@ async def fetch_jd_content_on_demand(
 
 
 def enrich_job_record(raw: Dict[str, Any], enable_enrichment: bool = True) -> Dict[str, Any]:
-    """Delegates to unified enrich_jobs.enrich_record() (jd-v10, zero fabrication)."""
+    """Delegates to unified enrich_jobs.enrich_record() (zero fabrication)."""
     out = dict(raw)
     out.setdefault("job_id", "")
     out.setdefault("platform", "")
@@ -6969,8 +7024,34 @@ def enrich_job_record(raw: Dict[str, Any], enable_enrichment: bool = True) -> Di
         out.setdefault("visa_sponsorship_status", "unknown")
         out.setdefault("is_enriched", 0)
         return out
+    _mark_board_salary(out)
     from enrich_jobs import enrich_record as _unified_enrich
     return _unified_enrich(out)
+
+
+def _mark_board_salary(rec: Dict[str, Any]) -> None:
+    """Hand the engine the pay an adapter read from the board's own fields.
+
+    Every adapter here fills salary_min/salary_max from a structured API or JSON-LD
+    field, never from description text. The engine ignores bare salary_min/max on
+    board rows (a stored value may be an old text guess), so without this mark a
+    board's pay (Lever salaryRange, Recruitee, Jobvite and UKG detail pages, ...)
+    was wiped whenever the description did not repeat it. Only fresh adapter
+    output passes here; rows read back from the database do not.
+    """
+    smin, smax = rec.get("salary_min"), rec.get("salary_max")
+    if smin is None and smax is None:
+        return
+    # The engine already reads these as board pay; a second copy could only disagree.
+    if any(not _is_empty_field(rec.get(k)) for k in ("salary", "compensation", "baseSalary", "salaryRange")):
+        return
+    fields = dict(rec["structured_fields"]) if isinstance(rec.get("structured_fields"), dict) else {}
+    if fields.get("salary"):
+        return
+    fields["salary"] = {"min": smin, "max": smax,
+                        "currency": rec.get("salary_currency") or None,
+                        "period": rec.get("salary_period") or None}
+    rec["structured_fields"] = fields
 
 def init_db(db_path: str):
     conn = sqlite3.connect(db_path)
@@ -7580,10 +7661,12 @@ async def run_extractor(
                                     job_item[mk] = extra_meta[mk]
                                     if mk == "location":
                                         job_item["is_us"] = 1 if _is_us_job(extra_meta[mk], extra_text=job_item.get("title") or "") else 0
-                            if extra_meta.get("salary_min") and not job_item.get("salary_min"):
-                                job_item["salary_min"] = extra_meta["salary_min"]
-                                job_item["salary_max"] = extra_meta["salary_max"]
-                                job_item["salary_currency"] = extra_meta.get("salary_currency", "USD")
+                            if ((extra_meta.get("salary_min") is not None or extra_meta.get("salary_max") is not None)
+                                    and job_item.get("salary_min") is None and job_item.get("salary_max") is None):
+                                job_item["salary_min"] = extra_meta.get("salary_min")
+                                job_item["salary_max"] = extra_meta.get("salary_max")
+                                if extra_meta.get("salary_currency"):
+                                    job_item["salary_currency"] = extra_meta["salary_currency"]
                                 if extra_meta.get("salary_period"):
                                     job_item["salary_period"] = extra_meta["salary_period"]
                     await asyncio.gather(*(_fill_jd(j) for j in valid_comp_jobs[:250]), return_exceptions=True)

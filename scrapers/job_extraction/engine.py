@@ -10,7 +10,18 @@ import os
 from pathlib import Path
 import re
 
-VERSION = 'jd-v12'
+VERSION = 'jd-v13'
+
+# Complete character references only. html.unescape() alone also decodes legacy names written
+# without ";" ("Research &not applicable" -> "Research ¬ applicable", "&copy writing" -> "© writing").
+_REFERENCE = re.compile(r'&(?:#[0-9]+;|#[xX][0-9A-Fa-f]+;|[A-Za-z][A-Za-z0-9]*;|nbsp\b)')
+# Markup sent entity-encoded: "&lt;p&gt;", "&lt;em&gt;", "&lt;/strong&gt;".
+_ENCODED_TAG = re.compile(r'&lt;\s*/?\s*[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]*?)?\s*/?\s*&gt;')
+
+
+def decode_references(text):
+    return _REFERENCE.sub(lambda m: unescape(m.group()), text)
+
 
 _BOUNDARY = re.compile(r'[;\n]|[.!?](?=\s|$)')
 
@@ -20,14 +31,16 @@ def description_text(value):
     text = str(value or '')
     # Greenhouse sends entity-escaped HTML ("&lt;p&gt;"): unescape first, or the
     # tags survive as literal text and no paragraph/list boundaries are kept.
-    if re.search(r'&lt;\s*/?\s*(?:p|div|li|ul|br|h[1-6]|span|strong)\b', text, re.I):
-        text = unescape(text)
+    # Text with no real markup whose tags are all encoded ("&lt;em&gt;Senior&lt;/em&gt;") is HTML too.
+    if (re.search(r'&lt;\s*/?\s*(?:p|div|li|ul|br|h[1-6]|span|strong)\b', text, re.I)
+            or ('<' not in text and _ENCODED_TAG.search(text))):
+        text = decode_references(text)
     text = re.sub(r'<(script|style)\b[^>]*>.*?</\1>', '', text, flags=re.I | re.S)
     text = re.sub(r'<\s*(?:br\s*/?|/p|/div|/li|/h[1-6]|/tr)\s*>', '\n', text, flags=re.I)
     text = re.sub(r'<!--.*?-->|</?[a-zA-Z][\w:-]*(?:\s+[^<>]*?)?\s*/?>', ' ', text, flags=re.S)
-    text = unescape(text)
+    text = decode_references(text)
     if re.search(r'&(?:amp|mdash|ndash|nbsp|rsquo|lsquo|rdquo|ldquo|lt|gt|quot|#\d+|#x[0-9a-f]+);', text, re.I):
-        text = unescape(text)
+        text = decode_references(text)  # escaped twice
     text = text.replace('\xa0', ' ')
     text = re.sub(
         r'\b([A-Za-z]+)([\$£€₹¥]\d)',
@@ -91,7 +104,9 @@ def requirement(text, start, end):
 
 
 _CURRENCY = r'(?:USD\s*\$|CAD\s*\$|AUD\s*\$|US\$|CA\$|C\$|AU\$|A\$|NZ\$|SG\$|S\$|HK\$|R\$|USD|CAD|AUD|NZD|SGD|HKD|INR|GBP|EUR|CHF|JPY|BRL|AED|SAR|SEK|NOK|DKK|PLN|ZAR|[$£€₹¥])'
-_NUMBER = r'\d+(?:[,.]\d+)*'
+# "60 000" / "120'000" / "120’000": space- or apostrophe-grouped thousands (FR, CH, Nordic) are one number.
+# The grouped form must end the number, so "Grade 5 100,000" is not read as 5100.
+_NUMBER = r"(?:\d{1,3}(?:[ '’]\d{3})+(?![\d,.']\d)|\d+(?:[,.]\d+)*)"
 _UNIT = r'(?:crores?|lakhs?|lacs?|LPA|Cr|thousand|million|k|m|l)\b'
 _INLINE_PERIOD = r'(?:/\s*(?:hr|hour|yr|year|mo|month|wk|week|day)\b|\s+per\s+(?:hour|hr|year|yr|month|week|day)\b)'
 _MONEY = re.compile(
@@ -132,7 +147,7 @@ def currency_of(text):
 
 
 def amount(number, unit=None, currency_hint=None):
-    number = str(number).strip().replace(' ', '')
+    number = re.sub(r"[\s'’]", '', str(number))
     if ',' in number and '.' in number:
         # Last separator is decimal when both locale separators occur.
         number = number.replace('.', '').replace(',', '.') if number.rfind(',') > number.rfind('.') else number.replace(',', '')
@@ -254,7 +269,7 @@ def salary_candidates(text, field='description', source='jd'):
             cur_hint = (g['c1'] or g['c2'] or g['suffix'] or '').replace(' ', '').upper() or None
             low = amount(g['n1'], unit1, cur_hint)
             high = amount(g['n2'], unit2, cur_hint) if g['n2'] else low
-            if g['n2'] and not unit1 and not unit2 and re.fullmatch(r'\d{1,3}', g['n1']) and re.search(r'[,\.]\d{3}$', g['n2']) and low * 1000 <= high:
+            if g['n2'] and not unit1 and not unit2 and re.fullmatch(r'\d{1,3}', g['n1']) and re.search(r"[,. '’]\d{3}$", g['n2']) and low * 1000 <= high:
                 low *= 1000
         except (InvalidOperation, ValueError):
             continue
@@ -727,6 +742,35 @@ SOURCE_KEYS = ('source_board', 'salary', 'salary_min', 'salary_max', 'salary_cur
                'work_mode', 'job_type', 'experience', 'compensation', 'baseSalary', 'salaryRange', 'structured_fields')
 
 
+def _board_number(value):
+    """A board pay amount: a number, or a number sent as text ("90000", "90,000.00")."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value if Decimal(str(value)).is_finite() else None  # kept as sent: 70000.0 stays a float
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not re.fullmatch(r'\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?', text):
+        return None
+    number = Decimal(text.replace(',', ''))
+    return int(number) if number == number.to_integral_value() else float(number)
+
+
+_BOARD_CURRENCY_SYMBOLS = {'£': 'GBP', '€': 'EUR', '₹': 'INR', 'US$': 'USD', 'CA$': 'CAD', 'C$': 'CAD', 'AU$': 'AUD',
+                           'A$': 'AUD', 'NZ$': 'NZD', 'SG$': 'SGD', 'S$': 'SGD', 'HK$': 'HKD', 'R$': 'BRL'}
+
+
+def _board_currency(value):
+    """An ISO 4217 code from a board field, or None: never a guess ("Dollars", "$" alone)."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip().upper()
+    if re.fullmatch(r'[A-Z]{3}', text):
+        return text
+    return _BOARD_CURRENCY_SYMBOLS.get(text)
+
+
 def _structured_salary(source):
     # Only explicit board adapters mark structured_fields; legacy guesses are not facts.
     sf = source.get('structured_fields') or {}
@@ -735,22 +779,32 @@ def _structured_salary(source):
         values = {'min': source.get('salary_min'), 'max': source.get('salary_max'), 'currency': source.get('salary_currency'), 'period': source.get('salary_period')}
     if not isinstance(values, dict):
         return []
-    value = values.get('value') if isinstance(values.get('value'), dict) else values
-    low, high = value.get('minValue', value.get('min')), value.get('maxValue', value.get('max'))
-    if low is None and high is None and isinstance(value.get('value'), (int, float)):
-        low = high = value['value']
-    if low is None and high is None:
+    value = values
+    inner = values.get('value')
+    if isinstance(inner, dict) and any(inner.get(k) is not None for k in ('minValue', 'maxValue', 'min', 'max', 'value')):
+        value = inner  # schema.org: the range sits in the nested QuantitativeValue
+    # else the nested value gives only the unit and the range is on the salary itself.
+    raw_low, raw_high = value.get('minValue', value.get('min')), value.get('maxValue', value.get('max'))
+    if raw_low is None and raw_high is None:
+        raw_low = raw_high = value.get('value')
+    if raw_low is None and raw_high is None:
         return []
-    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not Decimal(str(v)).is_finite() or v < 0 for v in (low, high) if v is not None):
+    low, high = _board_number(raw_low), _board_number(raw_high)
+    if (raw_low is not None and low is None) or (raw_high is not None and high is None):
+        return []  # a value that is not a plain number ("competitive", "DOE")
+    # 0 is a placeholder ("minValue": 0), not pay; an inverted range is a data error.
+    if any(v <= 0 for v in (low, high) if v is not None) or (low is not None and high is not None and low > high):
         return []
-    unit = str(value.get('unitText') or values.get('period') or value.get('interval') or '').lower()
+    nested_unit = inner.get('unitText') if isinstance(inner, dict) else None
+    unit = str(value.get('unitText') or nested_unit or values.get('unitText') or values.get('period')
+               or value.get('interval') or '').lower()
     period = {'hourly': 'hour', 'annually': 'year', 'annual': 'year', 'yearly': 'year',
               'monthly': 'month', 'weekly': 'week', 'daily': 'day'}.get(unit, unit)
     if period not in _PERIODS:
         # Lever/Ashby style intervals: "per-year-salary", "per_hour_wage", "PER_YEAR".
         token = re.search(r'\b(hour|year|annum|month|week|day)\b', period.replace('-', ' ').replace('_', ' '))
         period = {'annum': 'year'}.get(token.group(1), token.group(1)) if token else period
-    resolved_currency = values.get('currency') or source.get('salary_currency')
+    resolved_currency = _board_currency(values.get('currency') or source.get('salary_currency'))
     resolved_period = period if period in _PERIODS else None
     return [{'min': low, 'max': high, 'currency': resolved_currency,
              'period': resolved_period, 'component': values.get('component', 'base'),

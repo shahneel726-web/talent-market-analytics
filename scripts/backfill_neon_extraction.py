@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safe, batched, dry-run-first Neon extraction backfill (jd-v12).
+"""Safe, batched, dry-run-first Neon extraction backfill (jd-v13).
 
 Capabilities:
   1. Rich-description shards (DB2-DB5): re-extract h1b_status, visa_sponsorship_status,
