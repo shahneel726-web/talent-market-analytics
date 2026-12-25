@@ -2679,7 +2679,7 @@ def _is_empty_field(val: Any) -> bool:
 
 
 async def fetch_jd_content_on_demand(
-    http: AsyncHTTPClient, platform: str, url: str
+    http: AsyncHTTPClient, platform: str, url: str, company_slug: str = ""
 ) -> Tuple[str, Dict[str, Any]]:
     """
     On-demand live JD fetcher for ATS boards whose list endpoints omit full descriptions
@@ -2689,6 +2689,10 @@ async def fetch_jd_content_on_demand(
     if not url or not url.startswith("http"):
         return "", {}
     meta: Dict[str, Any] = {}
+    def _norm_unit(raw_u: Any) -> str:
+        u = str(raw_u or "").lower().strip()
+        return {"hourly": "hour", "hour": "hour", "annually": "year", "annual": "year", "yearly": "year", "year": "year",
+                "monthly": "month", "month": "month", "weekly": "week", "week": "week", "daily": "day", "day": "day"}.get(u, "")
     try:
         if "greenhouse.io" in url:
             m = re.search(r"greenhouse\.io/([^/]+)/jobs/(\d+)", url)
@@ -2769,11 +2773,15 @@ async def fetch_jd_content_on_demand(
                     if len(desc) > 50:
                         return html.unescape(desc), meta
 
-        if "myworkdayjobs.com/" in url:
-            m_w = re.search(r"https?://(([^./]+)(?:\.[^/]+)?\.myworkdayjobs\.com)/([^/]+)(/job/.*)$", url)
-            if m_w:
-                host, comp, site, ext_path = m_w.group(1), m_w.group(2), m_w.group(3), m_w.group(4)
-                api = f"https://{host}/wday/cxs/{comp}/{site}{ext_path}"
+        if "myworkdayjobs.com/" in url or "myworkdaysite.com/" in url:
+            m_ws = re.search(r"https?://([^/]+\.myworkdaysite\.com)/(?:[a-z]{2}-[A-Z]{2}/)?recruiting/([^/]+)/([^/]+)(/job/.*)$", url)
+            m_wj = re.search(r"https?://(([^./]+)(?:\.[^/]+)?\.myworkdayjobs\.com)/(?:[a-z]{2}-[A-Z]{2}/)?([^/]+)(/job/.*)$", url)
+            api = ""
+            if m_ws:
+                api = f"https://{m_ws.group(1)}/wday/cxs/{m_ws.group(2)}/{m_ws.group(3)}{m_ws.group(4)}"
+            elif m_wj:
+                api = f"https://{m_wj.group(1)}/wday/cxs/{m_wj.group(2)}/{m_wj.group(3)}{m_wj.group(4)}"
+            if api:
                 st, data = await http.get_json(api)
                 if st == 200 and isinstance(data, dict):
                     info = data.get("jobPostingInfo") or {}
@@ -2793,14 +2801,28 @@ async def fetch_jd_content_on_demand(
 
         if "apply.workable.com/" in url:
             m_wk = re.search(r"apply\.workable\.com/([^/]+)/j/([^/?#]+)", url)
-            if m_wk:
-                api = f"https://apply.workable.com/api/v2/accounts/{m_wk.group(1)}/jobs/{m_wk.group(2)}"
+            m_wk_short = re.search(r"apply\.workable\.com/j/([^/?#]+)", url)
+            wk_slug, wk_code = "", ""
+            if m_wk and m_wk.group(1).lower() != "j":
+                wk_slug, wk_code = m_wk.group(1), m_wk.group(2)
+            elif m_wk_short:
+                wk_code = m_wk_short.group(1)
+                wk_slug = company_slug.strip()
+            for try_slug in ([wk_slug] if wk_slug else []):
+                api = f"https://apply.workable.com/api/v2/accounts/{try_slug}/jobs/{wk_code}"
                 st, data = await http.get_json(api)
                 if st == 200 and isinstance(data, dict):
-                    if data.get("employment_type"):
-                        meta["employment_type"] = str(data["employment_type"])
+                    if data.get("employment_type") or data.get("type"):
+                        meta["employment_type"] = str(data.get("employment_type") or data.get("type"))
                     if data.get("workplace"):
                         meta["work_mode"] = str(data["workplace"])
+                    if data.get("salary_from") or data.get("salary_to"):
+                        meta["salary_min"] = data.get("salary_from")
+                        meta["salary_max"] = data.get("salary_to")
+                        meta["salary_currency"] = data.get("salary_currency_iso_code") or "USD"
+                        per = _norm_unit(data.get("salary_frequency"))
+                        if per:
+                            meta["salary_period"] = per
                     ts = parse_to_iso(data.get("published") or "")
                     if ts:
                         meta["posted_at"] = ts
@@ -2811,19 +2833,28 @@ async def fetch_jd_content_on_demand(
         if "ats.rippling.com/" in url:
             m_rp = re.search(r"ats\.rippling\.com/([^/]+)/jobs/([^/?#]+)", url)
             if m_rp:
-                api = f"https://api.rippling.com/platform/api/ats/v1/board/{m_rp.group(1)}/jobs/{m_rp.group(2)}"
-                st, data = await http.get_json(api)
-                if st == 200 and isinstance(data, dict):
-                    if data.get("workplaceType"):
-                        meta["work_mode"] = str(data["workplaceType"])
-                    if data.get("employmentType"):
-                        meta["employment_type"] = str(data["employmentType"])
-                    ts = parse_to_iso(data.get("createdAt") or data.get("updatedAt") or "")
-                    if ts:
-                        meta["posted_at"] = ts
-                    desc = str(data.get("description", {}).get("role", "") if isinstance(data.get("description"), dict) else data.get("description") or "")
-                    if len(desc) > 50:
-                        return html.unescape(desc), meta
+                for ver in ("v2", "v1"):
+                    api = f"https://api.rippling.com/platform/api/ats/{ver}/board/{m_rp.group(1)}/jobs/{m_rp.group(2)}"
+                    st, data = await http.get_json(api)
+                    if st == 200 and isinstance(data, dict):
+                        if data.get("workplaceType"):
+                            meta["work_mode"] = str(data["workplaceType"])
+                        emp = data.get("employmentType")
+                        if isinstance(emp, dict):
+                            emp = emp.get("label") or emp.get("name") or ""
+                        if emp:
+                            meta["employment_type"] = str(emp)
+                        ts = parse_to_iso(data.get("createdOn") or data.get("createdAt") or data.get("updatedAt") or "")
+                        if ts:
+                            meta["posted_at"] = ts
+                        raw_d = data.get("description")
+                        if isinstance(raw_d, dict):
+                            desc = "\n".join(str(raw_d.get(k) or "") for k in ("company", "role", "requirements", "benefits") if raw_d.get(k))
+                        else:
+                            desc = str(raw_d or "")
+                        if len(desc) > 50:
+                            return html.unescape(desc), meta
+                        break
 
         if "app.dover.com/apply/" in url:
             m_dv = re.search(r"app\.dover\.com/apply/([^/]+)/([^/?#]+)", url)
@@ -2854,7 +2885,12 @@ async def fetch_jd_content_on_demand(
             if m_ukg:
                 try:
                     u_data = json.loads(m_ukg.group(1))
-                    desc = u_data.get("Description") or ""
+                    parts = [
+                        str(u_data.get("Description") or "").strip(),
+                        str(u_data.get("PayTransparencyPolicyStatement") or "").strip(),
+                        str(u_data.get("TravelDescription") or "").strip(),
+                    ]
+                    desc = "\n".join(p for p in parts if p)
                     ts = parse_to_iso(u_data.get("PostedDate") or u_data.get("UpdatedDate") or "")
                     if ts:
                         meta["posted_at"] = ts
@@ -2862,6 +2898,21 @@ async def fetch_jd_content_on_demand(
                         meta["salary_min"] = u_data.get("CompensationAnnualMinimum")
                         meta["salary_max"] = u_data.get("CompensationAnnualMaximum")
                         meta["salary_currency"] = u_data.get("CompensationCurrencyCode") or "USD"
+                        meta["salary_period"] = "year"
+                    elif u_data.get("CompensationHourlyMinimum") or u_data.get("CompensationHourlyMaximum"):
+                        meta["salary_min"] = u_data.get("CompensationHourlyMinimum")
+                        meta["salary_max"] = u_data.get("CompensationHourlyMaximum")
+                        meta["salary_currency"] = u_data.get("CompensationCurrencyCode") or "USD"
+                        meta["salary_period"] = "hour"
+                    elif isinstance(u_data.get("PayRange"), dict):
+                        pr = u_data["PayRange"]
+                        pmin, pmax = pr.get("PayRangeMinimum"), pr.get("PayRangeMaximum")
+                        if pmin is not None or pmax is not None:
+                            meta["salary_min"] = pmin
+                            meta["salary_max"] = pmax
+                            meta["salary_currency"] = u_data.get("PayRangeCurrencyCode") or u_data.get("CompensationCurrencyCode") or "USD"
+                    elif isinstance(u_data.get("PayRange"), str) and u_data["PayRange"].strip():
+                        meta["salary"] = u_data["PayRange"].strip()
                     if len(desc) > 50:
                         return html.unescape(desc), meta
                 except Exception:
@@ -2891,7 +2942,10 @@ async def fetch_jd_content_on_demand(
                                 meta["salary_min"] = val.get("minValue")
                                 meta["salary_max"] = val.get("maxValue")
                                 meta["salary_currency"] = bs.get("currency", "USD")
-                            if len(desc) > 80:
+                                per = _norm_unit(val.get("unitText"))
+                                if per:
+                                    meta["salary_period"] = per
+                            if len(desc) > 50:
                                 return html.unescape(desc), meta
                 except Exception:
                     pass
@@ -3530,15 +3584,21 @@ async def run_extractor(
                         jobs_with_post_time += 1
 
                 if enable_enrichment and valid_comp_jobs:
-                    detail_sem = asyncio.Semaphore(8)
-                    async def _fill_jd(job_item: Dict[str, Any]):
-                        has_desc = bool(job_item.get("content") or job_item.get("description"))
+                    # Throttle Workday gently to avoid 429 bursts; pass company_slug for short Workable URLs.
+                    sem_size = 2 if platform == "workday" else 6
+                    detail_sem = asyncio.Semaphore(sem_size)
+                    async def _fill_jd(job_item: Dict[str, Any], req_timeout: float = 12.0):
+                        has_desc = len(str(job_item.get("content") or job_item.get("description") or "")) >= 50
                         if not has_desc or not job_item.get("posted_at"):
                             async with detail_sem:
                                 try:
                                     jd_txt, extra_meta = await asyncio.wait_for(
-                                        fetch_jd_content_on_demand(http, platform, job_item.get("apply_url") or ""),
-                                        timeout=10.0,
+                                        fetch_jd_content_on_demand(
+                                            http, platform,
+                                            job_item.get("apply_url") or "",
+                                            company_slug=job_item.get("company_slug") or "",
+                                        ),
+                                        timeout=req_timeout,
                                     )
                                 except Exception:
                                     jd_txt, extra_meta = "", {}
@@ -3554,7 +3614,15 @@ async def run_extractor(
                                 job_item["salary_min"] = extra_meta["salary_min"]
                                 job_item["salary_max"] = extra_meta["salary_max"]
                                 job_item["salary_currency"] = extra_meta.get("salary_currency", "USD")
+                                if extra_meta.get("salary_period"):
+                                    job_item["salary_period"] = extra_meta["salary_period"]
                     await asyncio.gather(*(_fill_jd(j) for j in valid_comp_jobs[:250]), return_exceptions=True)
+                    # Gentle second-pass retry for jobs still missing descriptions after transient 429s/timeouts.
+                    missing_jds = [j for j in valid_comp_jobs[:250] if len(str(j.get("content") or j.get("description") or "")) < 50]
+                    if missing_jds:
+                        detail_sem = asyncio.Semaphore(2)
+                        await asyncio.sleep(1.0)
+                        await asyncio.gather(*(_fill_jd(j, req_timeout=18.0) for j in missing_jds), return_exceptions=True)
                     bt = board_telemetry[platform]
                     for j in valid_comp_jobs:
                         bt["jobs"] += 1
