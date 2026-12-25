@@ -16,7 +16,7 @@ from scrapers.job_extraction.engine import VERSION, amount, description_text, ex
 
 class TestExtractionV11(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertEqual(VERSION, "jd-v11")
+        self.assertEqual(VERSION, "jd-v12")
 
     def test_education_no_ms_or_master_false_positives(self):
         cases = [

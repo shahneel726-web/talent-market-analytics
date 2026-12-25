@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 
-VERSION = 'jd-v11'
+VERSION = 'jd-v12'
 
 _BOUNDARY = re.compile(r'[;\n]|[.!?](?=\s|$)')
 
@@ -24,7 +24,7 @@ def description_text(value):
         text = unescape(text)
     text = re.sub(r'<(script|style)\b[^>]*>.*?</\1>', '', text, flags=re.I | re.S)
     text = re.sub(r'<\s*(?:br\s*/?|/p|/div|/li|/h[1-6]|/tr)\s*>', '\n', text, flags=re.I)
-    text = re.sub(r'<[^>]+>', ' ', text)
+    text = re.sub(r'<!--.*?-->|</?[a-zA-Z][\w:-]*(?:\s+[^<>]*?)?\s*/?>', ' ', text, flags=re.S)
     text = unescape(text)
     if re.search(r'&(?:amp|mdash|ndash|nbsp|rsquo|lsquo|rdquo|ldquo|lt|gt|quot|#\d+|#x[0-9a-f]+);', text, re.I):
         text = unescape(text)
@@ -60,7 +60,19 @@ def evidence(text, start, end, field='description', context=False):
 
 
 def requirement(text, start, end):
-    ev = evidence(text, start, end, context=True)['text'].lower()
+    modifier = re.match(
+        r'\s+(?:(?:is|are)\s+)?(not required|not necessary|optional|preferred|desirable|a plus|required|mandatory|essential)\b',
+        text[end:end + 40], re.I)
+    if modifier:
+        return 'required' if modifier[1].lower() in ('required', 'mandatory', 'essential') else 'preferred'
+    snippet = evidence(text, start, end, context=True)
+    ev = snippet['text'].lower()
+    # Prefer the modifier in this comma-delimited clause; retain shared list
+    # modifiers for constructions such as "SQL, Python and Excel required".
+    local = (text[snippet['start']:start].rsplit(',', 1)[-1] + text[start:end]
+             + text[end:snippet['end']].split(',', 1)[0]).lower()
+    if re.search(r'\b(?:required|must|essential|mandatory|minimum|optional|preferred|desirable|necessary|a plus|nice[- ]to[- ]have)\b', local):
+        ev = local
     # A trailing preferred/required modifier applies to this item.
     if re.search(r'\b(?:not required|not necessary|optional|nice[- ]to[- ]have|preferred|a plus|desirable)\b', ev):
         return 'preferred'
@@ -216,6 +228,17 @@ def salary_candidates(text, field='description', source='jd'):
             continue  # "revenue of CHF 11.20 billion", "projects of at least $5 Million"
         if not money_signal and re.search(r'\b(?:experience|team|founded|since)\b', before[-45:], re.I):
             continue
+        if g['n2']:
+            currencies = {currency_of(token) for token in (g['c1'], g['c2'], g['suffix']) if token}
+            currencies.discard(None)
+            if len(currencies) > 1:
+                continue
+            first_period = next((p for p, pat in _PERIODS.items()
+                                 if re.search(pat, text[match.end('n1'):match.start('n2')], re.I)), None)
+            if first_period:
+                second_period = re.match(r'\s*(?:/\s*|per\s+|an?\s+)(?:hours?|hrs?|years?|yrs?|months?|weeks?|days?|annum)\b', after, re.I)
+                if second_period and not re.search(_PERIODS[first_period], second_period.group(), re.I):
+                    continue
         if not g['c1'] and not g['u1'] and re.fullmatch(r'(?:19|20)\d{2}', g['n1']):
             continue
         try:
@@ -713,7 +736,7 @@ def _structured_salary(source):
         low = high = value['value']
     if low is None and high is None:
         return []
-    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in (low, high) if v is not None):
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not Decimal(str(v)).is_finite() or v < 0 for v in (low, high) if v is not None):
         return []
     unit = str(value.get('unitText') or values.get('period') or value.get('interval') or '').lower()
     period = {'hourly': 'hour', 'annually': 'year', 'annual': 'year', 'yearly': 'year',
@@ -746,7 +769,9 @@ def format_salary(low, high, currency=None, period=None):
     def money(value):
         if value is None:
             return ''
-        number = f'{value:,.0f}' if float(value) == int(float(value)) else f'{value:,.2f}'
+        decimal = Decimal(str(value))
+        precision = max(2, -decimal.normalize().as_tuple().exponent) if decimal != decimal.to_integral_value() else 0
+        number = f'{decimal:,.{precision}f}'
         if not currency:
             return number
         symbol = _CURRENCY_SYMBOLS.get(str(currency).upper())
@@ -756,6 +781,10 @@ def format_salary(low, high, currency=None, period=None):
         amount_text = f'{money(low)} - {money(high)}'
     else:
         amount_text = money(low if low is not None else high)
+    if amount_text and low is None:
+        amount_text = 'Up to ' + amount_text
+    elif amount_text and high is None:
+        amount_text = 'From ' + amount_text
     if not amount_text:
         return ''
     if period == 'biweekly':
@@ -1129,9 +1158,9 @@ _EDU_DEGREE_PATTERNS = [
     # Case-sensitive degree abbreviations: require dotted forms for 2-letter codes so "MS Office", "MS Excel",
     # state "MS", "MA", "ME", "BA", "BE" never become degrees. Bare BS/MS allowed only with explicit degree context.
     (re.compile(r"\b(?:Ph\.?D\.?)\b"), "PhD"),
-    (re.compile(r"\b(?:M\.S\.|M\.Sc\.|M\.Tech\.|MBA|M\.E\.|M\.A\.)\b|\bMS\s+(?:degree|in\s+[A-Z][a-z]+|or\s+(?:Ph\.?D|higher))\b|\bMS\s*/\s*MA\b|\bMA\s*/\s*MS\b"), "Master's Degree"),
-    (re.compile(r"\b(?:B\.S\.|B\.Sc\.|B\.Tech\.|B\.E\.|B\.A\.)\b|\bBS\s+(?:degree|in\s+[A-Z][a-z]+|or\s+(?:MS|higher|equivalent))\b|\bBS\s*/\s*BA\b|\bBA\s*/\s*BS\b|\bBA\s+in\s+[A-Z][a-z]+\b"), "Bachelor's Degree"),
-    (re.compile(r"\b(?:A\.S\.|A\.A\.)\b"), "Associate's Degree"),
+    (re.compile(r"\b(?:M\.S\.|M\.Sc\.|M\.Tech\.|MBA|M\.E\.|M\.A\.)(?!\w)|\bBS\s*/\s*MS\b|\bMS\s+(?:degree|in\s+[A-Z][a-z]+|or\s+(?:Ph\.?D|higher))\b|\bMS\s*/\s*MA\b|\bMA\s*/\s*MS\b"), "Master's Degree"),
+    (re.compile(r"\b(?:B\.S\.|B\.Sc\.|B\.Tech\.|B\.E\.|B\.A\.)(?!\w)|\bBS\s*/\s*MS\b|\bBS\s+(?:degree|in\s+[A-Z][a-z]+|or\s+(?:MS|higher|equivalent))\b|\bBS\s*/\s*BA\b|\bBA\s*/\s*BS\b|\bBA\s+in\s+[A-Z][a-z]+\b"), "Bachelor's Degree"),
+    (re.compile(r"\b(?:A\.S\.|A\.A\.)(?!\w)"), "Associate's Degree"),
     (re.compile(r"\b(?:University|College)\s+Degree\b", re.I), "College Degree"),
     (re.compile(r"\bDegree\s+in\s+(?:Computer Science|Data Science|Engineering|Chemical Engineering|Mathematics|Statistics|Physics|Science|Chemistry|Biology|STEM|Business|Finance|Accounting|Economics|Supply Chain|Logistics|Operations|Veterinary|Nursing|Radiologic|Human Resources|Marketing|Law|Information Technology)\b", re.I), "College Degree"),
 ]
@@ -1186,8 +1215,12 @@ def extract_certifications(text: str) -> list[str]:
 def extract_travel(text: str) -> str | None:
     if not text:
         return None
-    m = re.search(r'(?:travel(?:\s+required|\s+requirement|\s+expectation)?[:\s]+(?:up\s+to\s+|approximately\s+|~)?\d{1,3}%|\bup\s+to\s+\d{1,3}%\s+(?:domestic\s+|international\s+)?travel\b|\b\d{1,3}%\s+(?:domestic\s+|international\s+)?travel(?:\s+required)?\b)', text, re.I)
-    return m.group(0).strip()[:60] if m else None
+    percent = r'(?:100(?:\.0+)?|[1-9]?\d(?:\.\d+)?)\s*%'
+    pattern = (rf'\btravel(?:\s+required|\s+requirement|\s+expectation)?[:\s]+'
+               rf'(?:up\s+to\s+|approximately\s+|~)?{percent}|'
+               rf'(?<![\w.])(?:up\s+to\s+)?{percent}\s+(?:domestic\s+|international\s+)?travel(?:\s+required)?\b')
+    match = re.search(pattern, text, re.I)
+    return match.group() if match else None
 
 
 def extract_relocation(text: str) -> bool | None:

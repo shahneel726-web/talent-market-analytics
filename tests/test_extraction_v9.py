@@ -268,7 +268,7 @@ class TestEngineAndPipelineV9(unittest.TestCase):
         Relocation assistance is available.
         """
         out = extract_job({"title": "Program Manager", "location": "Spokane, WA", "description": jd})
-        self.assertEqual(out["extraction"]["version"], "jd-v11")
+        self.assertEqual(out["extraction"]["version"], "jd-v12")
         self.assertEqual(out["salary_min"], 696)
         self.assertEqual(out["salary_max"], 1044)
         self.assertEqual(out["salary_period"], "month")
@@ -295,7 +295,7 @@ class TestEngineAndPipelineV9(unittest.TestCase):
         self.assertEqual(rec["study_qualifications"], "")
         self.assertIsNone(rec["experience_min"])
         self.assertEqual(rec["h1b_status"], "unknown")
-        self.assertEqual(rec["extraction_version"], "jd-v11")
+        self.assertEqual(rec["extraction_version"], "jd-v12")
 
     def test_cap_plain_text_preserves_head_and_tail(self):
         text = "ABOUT_US " + ("x" * 10000) + " NO_VISA_SPONSORSHIP"

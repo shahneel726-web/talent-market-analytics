@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Unified Job Description Enrichment Engine (jd-v11, Zero-Fabrication).
+Unified Job Description Enrichment Engine (jd-v12, Zero-Fabrication).
 
 Used by:
   - extract_live_jobs.py (inline enrichment during scraping)
@@ -177,10 +177,14 @@ def enrich_record(
     sidebar_work_mode = raw.get("work_mode") or raw.get("office") or ""
     sidebar_job_type = raw.get("employment_type") or raw.get("job_type") or ""
     sidebar_comp = raw.get("compensation")
+    board_fields = dict(raw["structured_fields"]) if isinstance(raw.get("structured_fields"), dict) else {}
+    for key, value in (("work_mode", sidebar_work_mode), ("job_type", sidebar_job_type)):
+        if value:
+            board_fields.setdefault(key, value)
     compact_ext: dict[str, Any] = {"version": EXTRACTION_VERSION}
 
-    # 1. Main JD extraction engine (jd-v11)
-    if desc or sidebar_comp or sidebar_work_mode or sidebar_job_type or raw.get("salary"):
+    # 1. Main JD extraction engine (jd-v12)
+    if desc or sidebar_comp or board_fields or any(raw.get(k) for k in ("salary", "baseSalary", "salaryRange")):
         try:
             eng = extract_job({
                 "title": title,
@@ -192,12 +196,9 @@ def enrich_record(
                 "job_type": sidebar_job_type,
                 "compensation": sidebar_comp,
                 "salary": raw.get("salary") or "",
-                "structured_fields": {
-                    k: v for k, v in (
-                        ("work_mode", sidebar_work_mode),
-                        ("job_type", sidebar_job_type),
-                    ) if v
-                },
+                "structured_fields": board_fields,
+                "baseSalary": raw.get("baseSalary"),
+                "salaryRange": raw.get("salaryRange"),
             })
             if eng:
                 out["salary"] = eng.get("salary") or ""
