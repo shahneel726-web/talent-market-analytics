@@ -29,7 +29,11 @@ def description_text(value):
     if re.search(r'&(?:amp|mdash|ndash|nbsp|rsquo|lsquo|rdquo|ldquo|lt|gt|quot|#\d+|#x[0-9a-f]+);', text, re.I):
         text = unescape(text)
     text = text.replace('\xa0', ' ')
-    text = re.sub(r'([A-Za-z])([\$£€₹¥]\d)', r'\1 \2', text)
+    text = re.sub(
+        r'\b([A-Za-z]+)([\$£€₹¥]\d)',
+        lambda m: m.group(0) if m.group(2).startswith('$') and m.group(1).upper() in ('US', 'CA', 'AU', 'NZ', 'SG', 'HK', 'C', 'A', 'S', 'R') else f'{m.group(1)} {m.group(2)}',
+        text,
+    )
     text = re.sub(r'[^\S\n]+', ' ', text)
     text = re.sub(r' *\n *', '\n', text)
     return re.sub(r'\n\s*\n+', '\n\n', text).strip()
@@ -86,13 +90,13 @@ def requirement(text, start, end):
     return 'mentioned'
 
 
-_CURRENCY = r'(?:USD\s*\$|CAD\s*\$|AUD\s*\$|US\$|CA\$|C\$|AU\$|A\$|NZ\$|SG\$|S\$|HK\$|USD|CAD|AUD|NZD|SGD|HKD|INR|GBP|EUR|CHF|JPY|AED|SAR|SEK|NOK|DKK|PLN|BRL|ZAR|[$£€₹¥])'
+_CURRENCY = r'(?:USD\s*\$|CAD\s*\$|AUD\s*\$|US\$|CA\$|C\$|AU\$|A\$|NZ\$|SG\$|S\$|HK\$|R\$|USD|CAD|AUD|NZD|SGD|HKD|INR|GBP|EUR|CHF|JPY|BRL|AED|SAR|SEK|NOK|DKK|PLN|ZAR|[$£€₹¥])'
 _NUMBER = r'\d+(?:[,.]\d+)*'
-_UNIT = r'(?:crores?|lakhs?|lacs?|LPA|Cr|k|m|l)\b'
+_UNIT = r'(?:crores?|lakhs?|lacs?|LPA|Cr|thousand|million|k|m|l)\b'
 _INLINE_PERIOD = r'(?:/\s*(?:hr|hour|yr|year|mo|month|wk|week|day)\b|\s+per\s+(?:hour|hr|year|yr|month|week|day)\b)'
 _MONEY = re.compile(
     rf'(?<![\w.])(?:(?P<c1>{_CURRENCY})\s*)?(?P<n1>{_NUMBER})\s*(?P<u1>{_UNIT})?(?:\s*{_INLINE_PERIOD})?'
-    rf'(?:\s*(?:[-–—]|\bto\b)\s*(?:(?P<c2>{_CURRENCY})\s*)?(?P<n2>{_NUMBER})\s*(?P<u2>{_UNIT})?)?'
+    rf'(?:\s*(?:[-–—~]|\bto\b)\s*(?:(?P<c2>{_CURRENCY})\s*)?(?P<n2>{_NUMBER})\s*(?P<u2>{_UNIT})?)?'
     rf'(?:\s*(?P<suffix>{_CURRENCY})(?!\w))?', re.I)
 _PAY = re.compile(r'\b(?:salary|salaries|pay|paid|compensation|wage|wages|remuneration|earnings|OTE|on[- ]target earnings|bonus|commission|stipend)\b', re.I)
 _EMPLOYEE_PAY = re.compile(r'\b(?:salary|salaries|base\s+pay|pay\s+range|compensation|wage|wages|remuneration|earnings|OTE|on[- ]target earnings|bonus|commission)\b', re.I)
@@ -119,7 +123,7 @@ _PERIODS = {
 def currency_of(text):
     tokens = re.findall(_CURRENCY, text, re.I)
     mapping = {'USD$': 'USD', 'CAD$': 'CAD', 'AUD$': 'AUD', 'US$': 'USD', 'CA$': 'CAD', 'C$': 'CAD', 'AU$': 'AUD', 'A$': 'AUD',
-               'NZ$': 'NZD', 'SG$': 'SGD', 'S$': 'SGD', 'HK$': 'HKD', '£': 'GBP', '€': 'EUR', '₹': 'INR'}
+               'NZ$': 'NZD', 'SG$': 'SGD', 'S$': 'SGD', 'HK$': 'HKD', 'R$': 'BRL', '£': 'GBP', '€': 'EUR', '₹': 'INR'}
     found = {mapping.get(re.sub(r'\s+', '', t.upper()), re.sub(r'\s+', '', t.upper())) for t in tokens if t not in ('$', '¥')}
     found = {t for t in found if len(t) == 3 and t.isalpha()}
     if not found and re.search(r'\b(?:LPA|lakhs?|crores?)\b', text, re.I):
@@ -146,7 +150,7 @@ def amount(number, unit=None, currency_hint=None):
     # Guard against employer typo "$85,000K" where K is redundant on an already-thousands number.
     if u == 'k' and raw_val >= 1000:
         u = ''
-    multipliers = {'k': 1000, 'm': 1_000_000, 'l': 100_000, 'lpa': 100_000,
+    multipliers = {'k': 1000, 'thousand': 1000, 'm': 1_000_000, 'million': 1_000_000, 'l': 100_000, 'lpa': 100_000,
                    'lakh': 100_000, 'lakhs': 100_000, 'lac': 100_000, 'lacs': 100_000,
                    'cr': 10_000_000, 'crore': 10_000_000, 'crores': 10_000_000}
     value = raw_val * multipliers.get(u, 1)
@@ -184,7 +188,7 @@ def salary_candidates(text, field='description', source='jd'):
         # million-dollar project/company metric. Require an explicit employee-pay
         # label before accepting it as salary. Business values and measurements
         # are never compensation candidates merely because they contain "$".
-        million_unit = any((g.get(name) or '').lower() == 'm' for name in ('u1', 'u2'))
+        million_unit = any((g.get(name) or '').lower() in ('m', 'million') for name in ('u1', 'u2'))
         if ((_MEASUREMENT_MONEY.search(local_context) and not explicit_employee_pay) or
                 (_BUSINESS_MONEY.search(local_context) and not explicit_employee_pay) or
                 (million_unit and source == 'jd' and not explicit_employee_pay)):
@@ -404,6 +408,7 @@ _WORK_PATTERNS = [
                           r'|\b(?:position|role|job|opportunity)s?\s+(?:is|are)\s+(?:designated\s+as\s+|considered\s+|fully\s+|100%\s+|an?\s+)?(?:on[- ]?site|in[- ]office|in[- ]person)\b'
                           r'|\b(?:performed|located|based)\s+(?:\w+\s+){0,3}(?:on[- ]?site|in[- ]office)\s+(?:at|in)\b'
                           r'|\b(?:on[- ]?site|in[- ]office)\s+(?:attendance|presence)\s+(?:is\s+)?(?:required|mandatory|expected)\b'
+                          r'|\b(?:required|mandatory|expected)\s+(?:on[- ]?site|in[- ]office|in[- ]person)\s+(?:attendance|presence|work)\b'
                           r'|\b(?:requires?|required)\s+(?:\w+\s+){0,3}(?:on[- ]?site|in[- ]office)\s+(?:attendance|presence|work)\b'
                           r'|\b(?:5|five)\s+days\s+(?:a\s+week\s+|per\s+week\s+)?in\s+(?:the|our)\s+office\b'
                           r'|\b(?:fully|100%)\s+(?:on[- ]?site|in[- ]office|in[- ]person)\b', re.I)),
@@ -756,7 +761,7 @@ def _structured_salary(source):
 
 
 _CURRENCY_SYMBOLS = {'USD': '$', 'CAD': 'CA$', 'AUD': 'AU$', 'NZD': 'NZ$', 'SGD': 'SG$',
-                     'HKD': 'HK$', 'GBP': '£', 'EUR': '€', 'INR': '₹', 'JPY': '¥'}
+                     'HKD': 'HK$', 'GBP': '£', 'EUR': '€', 'INR': '₹', 'JPY': '¥', 'BRL': 'R$'}
 
 
 def format_salary(low, high, currency=None, period=None):
@@ -938,7 +943,7 @@ def dollar_currency(location):
 
 
 _COUNTRY_CURRENCY = {'US': 'USD', 'GB': 'GBP', 'IN': 'INR', 'DE': 'EUR', 'NL': 'EUR', 'FR': 'EUR', 'ES': 'EUR', 'IE': 'EUR',
-                     'IT': 'EUR', 'AU': 'AUD', 'SG': 'SGD', 'CA': 'CAD', 'NZ': 'NZD'}
+                     'IT': 'EUR', 'BR': 'BRL', 'AU': 'AUD', 'SG': 'SGD', 'CA': 'CAD', 'NZ': 'NZD'}
 
 
 def local_currency(location):
@@ -1277,15 +1282,23 @@ _STUDY_FIELD_REGEX = re.compile(
 )
 
 
+_EDU_PLACEHOLDERS = frozenset({
+    "", "-", "n/a", "na", "none", "not applicable", "not specified", "other", "unknown", "unspecified",
+    "not required", "no requirement", "equivalent experience",
+    "expérience équivalente", "gleichwertige erfahrung", "experiencia equivalente",
+})
+
+
 def _extract_study_details(text, existing_edu, basic_q, pref_q):
     """Extract normalized degree list and study/qualification summary from JD text."""
     degrees = []
     for item in (existing_edu or []):
-        # Ignore bare "associate" from legacy regex unless paired with "degree"
-        if str(item).replace('\u2019', "'").strip().lower() in ("associate", "associates", "associate's"):
+        low_item = str(item).replace('\u2019', "'").strip().lower()
+        # Ignore bare "associate" from legacy regex and multilingual non-degree placeholders
+        if low_item in ("associate", "associates", "associate's") or low_item in _EDU_PLACEHOLDERS:
             continue
         canon = _canonical_edu_label(str(item))
-        if canon and canon not in degrees:
+        if canon and canon.lower() not in _EDU_PLACEHOLDERS and canon not in degrees:
             degrees.append(canon)
     for deg_re, deg_name in _EDU_DEGREE_PATTERNS:
         if deg_re.search(text) and deg_name not in degrees:

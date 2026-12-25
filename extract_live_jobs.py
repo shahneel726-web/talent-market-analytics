@@ -157,6 +157,22 @@ def is_us_location(loc_input: Any, extra_text: str = "") -> bool:
     return False
 
 
+_EXPLICIT_ISO_US = {"US", "USA", "UNITED STATES", "UNITED STATES OF AMERICA"}
+
+
+def _is_us_job(loc_input: Any, extra_text: str = "", country_code: str = "") -> bool:
+    """Strict US check that avoids marking non-US remote jobs (e.g. 'Remote, Germany') as US."""
+    cc = str(country_code or "").strip().upper()
+    if cc:
+        if cc in _EXPLICIT_ISO_US:
+            return True
+        if len(cc) in (2, 3) and cc.isalpha():
+            # Non-US country code wins unless the location/title explicitly mentions US.
+            combined = f"{loc_input or ''} {extra_text or ''}".lower()
+            return any(u in combined for u in ("united states", ", us", "usa", "(us)", "- us", "us -"))
+    return is_us_location(loc_input, extra_text=extra_text)
+
+
 INDIA_CITIES_SAMPLE = {
     "bengaluru", "bangalore", "hyderabad", "pune", "mumbai", "delhi", "new delhi",
     "gurgaon", "gurugram", "noida", "greater noida", "chennai", "kolkata", "ahmedabad",
@@ -213,10 +229,13 @@ def parse_to_iso(val: Any) -> str:
     """Standardizes various ATS timestamp formats into an ISO 8601 UTC string."""
     if not val:
         return ""
-    # Epoch milliseconds (Lever style)
-    if isinstance(val, (int, float)):
+    # Epoch timestamps: seconds (~1e9..1e10, e.g. Eightfold/Gem) vs ms (>=1e11, e.g. Lever)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if val <= 0:
+            return ""
         try:
-            return datetime.fromtimestamp(val / 1000.0, tz=timezone.utc).isoformat()
+            sec = val / 1000.0 if val >= 1e11 else float(val)
+            return datetime.fromtimestamp(sec, tz=timezone.utc).isoformat()
         except Exception:
             return ""
 
@@ -244,17 +263,20 @@ def parse_to_iso(val: Any) -> str:
             except Exception:
                 pass
 
-        # Relative dates (e.g. Workday "Posted Today", "Posted Yesterday", "Posted 3 Days Ago", "Posted 30+ Days Ago")
+        # Relative dates (e.g. Workday "Posted Today", "Posted Yesterday", "Posted 3 Days Ago")
+        # Open-ended buckets like "Posted 30+ Days Ago" carry no exact date — return "".
         low = s.lower()
         today_utc = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         if re.fullmatch(r"(?:posted\s+)?(?:today|just\s+now)", low):
             return today_utc.isoformat()
         if re.fullmatch(r"(?:posted\s+)?yesterday", low):
             return (today_utc - timedelta(days=1)).isoformat()
-        m_days = re.match(r"^(?:posted\s+)?(\d+)\+?\s+days?\s+ago$", low)
+        if re.match(r"^(?:posted\s+)?\d+\+\s+days?\s+ago$", low):
+            return ""
+        m_days = re.match(r"^(?:posted\s+)?(\d+)\s+days?\s+ago$", low)
         if m_days:
             return (today_utc - timedelta(days=int(m_days.group(1)))).isoformat()
-        m_hours = re.match(r"^(?:posted\s+)?(\d+)\+?\s+hours?\s+ago$", low)
+        m_hours = re.match(r"^(?:posted\s+)?(\d+)\s+hours?\s+ago$", low)
         if m_hours:
             return (datetime.now(timezone.utc) - timedelta(hours=int(m_hours.group(1)))).isoformat()
 
@@ -655,6 +677,88 @@ class AsyncHTTPClient:
                 except Exception:
                     return 0, None, {}
 
+    async def request_raw(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        json_data: Any = None,
+        follow_redirects: bool = True,
+        max_bytes: int = 4_000_000,
+    ) -> Tuple[int, str, Dict[str, str]]:
+        """Performs GET/POST/HEAD and returns (status, text, lowercased_headers) even on 3xx/4xx/5xx."""
+        host = self._get_host(url)
+        host_sem = self._get_host_sem(host)
+        req_headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
+        if headers:
+            req_headers.update(headers)
+        async with self.semaphore:
+            async with host_sem:
+                await self._wait_for_host(host)
+                if not HAS_AIOHTTP or not self._session:
+                    import urllib.request
+                    class _NoRedir(urllib.request.HTTPRedirectHandler):
+                        def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                            return None
+                    try:
+                        opener = urllib.request.build_opener() if follow_redirects else urllib.request.build_opener(_NoRedir)
+                        data_b = None
+                        if json_data is not None:
+                            data_b = json.dumps(json_data).encode("utf-8")
+                            req_headers.setdefault("Content-Type", "application/json")
+                        req = urllib.request.Request(url, data=data_b, headers=req_headers, method=method.upper())
+                        with opener.open(req, timeout=self.timeout) as resp:
+                            rh = {k.lower(): v for k, v in resp.headers.items()}
+                            body = "" if method.upper() == "HEAD" else resp.read(max_bytes).decode("utf-8", errors="replace")
+                            return resp.status, body, rh
+                    except urllib.error.HTTPError as e:
+                        rh = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+                        body = ""
+                        try:
+                            body = e.read(max_bytes).decode("utf-8", errors="replace")
+                        except Exception:
+                            pass
+                        return e.code, body, rh
+                    except Exception:
+                        return 0, "", {}
+                try:
+                    kwargs: Dict[str, Any] = {"headers": headers, "allow_redirects": follow_redirects}
+                    if json_data is not None:
+                        kwargs["json"] = json_data
+                    async with self._session.request(method.upper(), url, **kwargs) as resp:
+                        rh = {k.lower(): v for k, v in resp.headers.items()}
+                        if method.upper() == "HEAD":
+                            return resp.status, "", rh
+                        raw = await resp.content.read(max_bytes)
+                        return resp.status, raw.decode("utf-8", errors="replace"), rh
+                except (asyncio.TimeoutError, aiohttp.ClientError):
+                    return 0, "", {}
+                except Exception:
+                    return 0, "", {}
+
+    async def get_with_cookies(
+        self, url: str, headers: Optional[Dict[str, str]] = None
+    ) -> Tuple[int, str, Dict[str, str], Dict[str, str]]:
+        """GET returning (status, body, response_headers, cookie_dict) for CSRF-bootstrapped sites like Phenom."""
+        st, body, rh = await self.request_raw("GET", url, headers=headers, follow_redirects=True)
+        cookies: Dict[str, str] = {}
+        # Parse Set-Cookie from response headers or session cookie jar if available
+        if HAS_AIOHTTP and self._session is not None:
+            try:
+                for c in self._session.cookie_jar.filter_cookies(url).values():
+                    cookies[c.key] = c.value
+            except Exception:
+                pass
+        raw_sc = rh.get("set-cookie", "")
+        if raw_sc:
+            for part in re.split(r",\s*(?=[^;=\s]+=)", raw_sc):
+                kv = part.split(";", 1)[0]
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    cookies.setdefault(k.strip(), v.strip())
+        return st, body, rh, cookies
+
 
 _GARBAGE_COMPANY_RE = re.compile(
     r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -774,30 +878,34 @@ async def extract_greenhouse(http: AsyncHTTPClient, slug: str, full_content: boo
     if status != 200 or not isinstance(data, dict):
         return status, []
 
-    company_name = data.get("name") or slug.title()
+    board_company_name = (data.get("name") or "").strip()
     jobs = data.get("jobs") or []
     extracted = []
     now_iso = datetime.now(timezone.utc).isoformat()
 
     for j in jobs:
+        if not isinstance(j, dict):
+            continue
         loc_obj = j.get("location") or {}
         loc_str = loc_obj.get("name", "") if isinstance(loc_obj, dict) else str(loc_obj)
-        depts = [d.get("name") for d in (j.get("departments") or []) if d.get("name")]
-        offices = [o.get("name") for o in (j.get("offices") or []) if o.get("name")]
+        depts = [d.get("name") for d in (j.get("departments") or []) if isinstance(d, dict) and d.get("name")]
+        offices = [o.get("name") for o in (j.get("offices") or []) if isinstance(o, dict) and o.get("name")]
+        comp_name = board_company_name or str(j.get("company_name") or "").strip() or slug.title()
 
         first_pub = j.get("first_published") or ""
         updated = j.get("updated_at") or ""
         raw_ts = first_pub or updated
 
-        content_raw = j.get("content", "") if full_content else ""
+        # Greenhouse double-encodes HTML entities in content
+        content_raw = html.unescape(j.get("content") or "") if full_content else ""
         extracted.append({
             "job_id": f"greenhouse_{slug}_{j.get('id')}",
             "platform": "greenhouse",
-            "company_name": company_name,
+            "company_name": comp_name,
             "company_slug": slug,
-            "title": j.get("title", "").strip(),
+            "title": (j.get("title") or "").strip(),
             "location": loc_str.strip(),
-            "is_us": 1 if is_us_location(loc_str, extra_text=f"{j.get('title', '')} {' '.join(offices)}") else 0,
+            "is_us": 1 if _is_us_job(loc_str, extra_text=f"{j.get('title', '')} {' '.join(offices)}") else 0,
             "apply_url": j.get("absolute_url", ""),
             "department": ", ".join(filter(None, depts)),
             "office": ", ".join(filter(None, offices)),
@@ -811,13 +919,63 @@ async def extract_greenhouse(http: AsyncHTTPClient, slug: str, full_content: boo
     return status, extracted
 
 
+_LEVER_INTERVAL_MAP = {
+    "1-YEAR": "year", "PER-YEAR-SALARY": "year", "YEAR": "year", "YEARLY": "year", "ANNUAL": "year", "ANNUALLY": "year",
+    "1-MONTH": "month", "MONTH": "month", "MONTHLY": "month",
+    "1-WEEK": "week", "WEEK": "week", "WEEKLY": "week",
+    "1-DAY": "day", "DAY": "day", "DAILY": "day",
+    "1-HOUR": "hour", "PER-HOUR-WAGE": "hour", "HOUR": "hour", "HOURLY": "hour",
+}
+
+
+def _lever_assemble_description(j: Dict[str, Any]) -> str:
+    """Assemble full Lever body from HTML description + lists[] (descriptionPlain drops lists[])."""
+    parts: List[str] = []
+    intro = j.get("description") or ""
+    if isinstance(intro, str) and intro.strip():
+        parts.append(intro.strip())
+    for sec in j.get("lists") or []:
+        if not isinstance(sec, dict):
+            continue
+        heading = (sec.get("text") or "").strip()
+        content = (sec.get("content") or "").strip()
+        if not content:
+            continue
+        parts.append(f"<h3>{heading}</h3>\n{content}" if heading else content)
+    if parts:
+        return "\n\n".join(parts)[:25_000]
+    plain = j.get("descriptionPlain") or ""
+    return plain.strip()[:25_000] if isinstance(plain, str) else ""
+
+
 async def extract_lever(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://api.lever.co/v0/postings/{slug}?mode=json"
+    raw_slug = (slug or "").strip().rstrip("/")
+    api_host = "api.lever.co"
+    board_host = "jobs.lever.co"
+    tenant = raw_slug
+    if raw_slug.startswith(("http://", "https://")):
+        parsed = urlparse(raw_slug)
+        h = (parsed.hostname or "").lower()
+        if h == "jobs.eu.lever.co":
+            api_host = "api.eu.lever.co"
+            board_host = "jobs.eu.lever.co"
+        segs = [s for s in parsed.path.split("/") if s]
+        tenant = unquote(segs[0]) if segs else raw_slug
+    if not tenant:
+        return 400, []
+
+    url = f"https://{api_host}/v0/postings/{quote(tenant, safe='')}?mode=json"
     status, data = await http.get_json(url)
     if status != 200 or not isinstance(data, list):
         return status, []
 
-    company_name = slug.replace("-", " ").title()
+    # Lever API continues serving postings after the public board page is taken down (404).
+    if data:
+        b_st, _, _ = await http.request_raw("HEAD", f"https://{board_host}/{quote(tenant, safe='')}", follow_redirects=True)
+        if b_st == 404:
+            return 404, []
+
+    company_name = tenant.replace("-", " ").title()
     extracted = []
     now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -825,30 +983,42 @@ async def extract_lever(http: AsyncHTTPClient, slug: str, full_content: bool) ->
         if not isinstance(j, dict):
             continue
         cats = j.get("categories") or {}
-        loc_str = cats.get("location", "")
-        country = j.get("country", "")
-        if country.upper() == "US" or not loc_str:
-            loc_str = f"{loc_str}, US".strip(", ") if loc_str else "United States"
+        primary_loc = str(cats.get("location") or "").strip()
+        all_locs = [str(x).strip() for x in (cats.get("allLocations") or []) if isinstance(x, str) and x.strip()]
+        if primary_loc and primary_loc not in all_locs:
+            all_locs.insert(0, primary_loc)
+        loc_str = "; ".join(dict.fromkeys(all_locs)) if all_locs else primary_loc
+        country = str(j.get("country") or "").strip().upper()
+        if country == "US" and loc_str and "us" not in loc_str.lower() and "united states" not in loc_str.lower():
+            loc_str = f"{loc_str}, US"
+        elif country == "US" and not loc_str:
+            loc_str = "United States"
 
         dept_val = cats.get("team") or cats.get("department", "")
-        dept = dept_val.get("name", "") if isinstance(dept_val, dict) else str(dept_val)
+        dept = dept_val.get("name", "") if isinstance(dept_val, dict) else str(dept_val or "")
         emp_val = cats.get("commitment", "")
-        emp_type = emp_val.get("name", "") if isinstance(emp_val, dict) else str(emp_val)
+        emp_type = emp_val.get("name", "") if isinstance(emp_val, dict) else str(emp_val or "")
         workplace_val = j.get("workplaceType", "")
-        workplace = workplace_val.get("name", "") if isinstance(workplace_val, dict) else str(workplace_val)
+        workplace = workplace_val.get("name", "") if isinstance(workplace_val, dict) else str(workplace_val or "")
 
         created_ms = j.get("createdAt")
         posted_iso = parse_to_iso(created_ms)
+        content_raw = _lever_assemble_description(j) if full_content else ""
 
-        content_raw = (j.get("descriptionPlain") or j.get("description", "")) if full_content else ""
-        extracted.append({
-            "job_id": f"lever_{slug}_{j.get('id')}",
+        sal_range = j.get("salaryRange") if isinstance(j.get("salaryRange"), dict) else {}
+        sal_min = sal_range.get("min")
+        sal_max = sal_range.get("max")
+        sal_curr = str(sal_range.get("currency") or "").strip().upper()
+        sal_per = _LEVER_INTERVAL_MAP.get(str(sal_range.get("interval") or "").strip().upper(), "")
+
+        rec: Dict[str, Any] = {
+            "job_id": f"lever_{tenant}_{j.get('id')}",
             "platform": "lever",
             "company_name": company_name,
-            "company_slug": slug,
-            "title": j.get("text", "").strip(),
+            "company_slug": tenant,
+            "title": (j.get("text") or "").strip(),
             "location": loc_str.strip(),
-            "is_us": 1 if (country.upper() == "US" or is_us_location(loc_str, extra_text=j.get("text", "")) or workplace == "remote") else 0,
+            "is_us": 1 if _is_us_job(loc_str, extra_text=j.get("text", ""), country_code=country) else 0,
             "apply_url": j.get("applyUrl") or j.get("hostedUrl", ""),
             "department": str(dept),
             "office": str(workplace),
@@ -859,49 +1029,169 @@ async def extract_lever(http: AsyncHTTPClient, slug: str, full_content: bool) ->
             "raw_timestamp": str(created_ms or ""),
             "content": clean_html(content_raw) if full_content else "",
             "extracted_at": now_iso,
-        })
+        }
+        if sal_min is not None or sal_max is not None:
+            rec["salary_min"] = sal_min
+            rec["salary_max"] = sal_max
+            if sal_curr:
+                rec["salary_currency"] = sal_curr
+            if sal_per:
+                rec["salary_period"] = sal_per
+        extracted.append(rec)
     return status, extracted
 
 
+_ASHBY_INTERVAL_MAP = {
+    "HOURLY": "hour", "1 HOUR": "hour",
+    "DAILY": "day", "1 DAY": "day",
+    "WEEKLY": "week", "1 WEEK": "week",
+    "MONTHLY": "month", "1 MONTH": "month",
+    "ANNUALLY": "year", "YEARLY": "year", "1 YEAR": "year",
+}
+
+
+def _ashby_app_data(page_html: str) -> Optional[Dict[str, Any]]:
+    marker = page_html.find("window.__appData")
+    start = page_html.find("{", marker) if marker >= 0 else -1
+    if start < 0:
+        return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(page_html, start)
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        return None
+
+
+def _ashby_parse_comp(comp: Any) -> Tuple[Optional[float], Optional[float], str, str, str]:
+    if not isinstance(comp, dict):
+        return None, None, "", "", ""
+    summary = str(comp.get("compensationTierSummary") or comp.get("scrapeableCompensationSalarySummary") or "").strip()
+    tiers = comp.get("compensationTiers")
+    if isinstance(tiers, list):
+        for tier in tiers:
+            if not isinstance(tier, dict):
+                continue
+            for c in tier.get("components") or []:
+                if isinstance(c, dict) and c.get("compensationType") == "Salary":
+                    per = _ASHBY_INTERVAL_MAP.get(str(c.get("interval") or "").strip().upper(), "year")
+                    curr = str(c.get("currencyCode") or "").strip().upper()
+                    return c.get("minValue"), c.get("maxValue"), curr, per, summary
+    for c in comp.get("summaryComponents") or []:
+        if isinstance(c, dict) and c.get("compensationType") == "Salary":
+            per = _ASHBY_INTERVAL_MAP.get(str(c.get("interval") or "").strip().upper(), "year")
+            curr = str(c.get("currencyCode") or "").strip().upper()
+            return c.get("minValue"), c.get("maxValue"), curr, per, summary
+    return None, None, "", "", summary
+
+
 async def extract_ashby(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=true"
+    url = f"https://api.ashbyhq.com/posting-api/job-board/{quote(slug, safe='%')}?includeCompensation=true"
+    board_url = f"https://jobs.ashbyhq.com/{quote(slug, safe='%')}"
     status, data = await http.get_json(url)
-    if status != 200 or not isinstance(data, dict):
+    hosted_fallback = False
+    jobs: List[Dict[str, Any]] = []
+    company_name = slug.replace("-", " ").title()
+
+    if status == 404:
+        # API disabled: fall back to embed view window.__appData (e.g. Whatnot).
+        e_st, e_html = await http.get_text(f"{board_url}?embed=js")
+        if e_st != 200 or not e_html:
+            return status, []
+        app_data = _ashby_app_data(e_html)
+        board = (app_data or {}).get("jobBoard") if isinstance(app_data, dict) else None
+        if not isinstance(board, dict):
+            return 404, []
+        org = (app_data or {}).get("organization") or {}
+        if isinstance(org, dict) and org.get("name"):
+            company_name = str(org["name"]).strip()
+        teams = {t["id"]: t for t in (board.get("teams") or []) if isinstance(t, dict) and t.get("id")}
+        for p in board.get("jobPostings") or []:
+            if not isinstance(p, dict) or not p.get("id") or not p.get("title"):
+                continue
+            t_info = teams.get(p.get("teamId"), {})
+            j_url = f"{board_url}/{quote(str(p['id']), safe='')}?embed=js"
+            jobs.append({
+                "id": p["id"],
+                "title": p["title"],
+                "location": p.get("locationName") or "",
+                "secondaryLocations": [{"location": sl.get("locationName")} for sl in (p.get("secondaryLocations") or []) if isinstance(sl, dict) and sl.get("locationName")],
+                "employmentType": p.get("employmentType") or "",
+                "workplaceType": p.get("workplaceType") or "",
+                "department": t_info.get("name") or "",
+                "jobUrl": j_url,
+                "applyUrl": j_url,
+                "compensation": {
+                    "compensationTierSummary": p.get("compensationTierSummary"),
+                    "compensationTiers": p.get("compensationTiers"),
+                },
+            })
+        hosted_fallback = True
+        status = 200
+    elif status == 200 and isinstance(data, dict):
+        raw_cn = data.get("organizationName")
+        if isinstance(raw_cn, dict):
+            company_name = str(raw_cn.get("name") or company_name)
+        elif isinstance(raw_cn, str) and raw_cn.strip():
+            company_name = raw_cn.strip()
+        jobs = data.get("jobs") or data.get("jobPostings") or []
+    else:
         return status, []
 
-    company_name = data.get("organizationName") or slug.replace("-", " ").title()
-    if isinstance(company_name, dict):
-        company_name = company_name.get("name") or slug.replace("-", " ").title()
+    # Check if hosted job pages are closed (e.g. Cursor, Supercell, PostHog); if 404, point links to ?embed=js.
+    use_embed_links = hosted_fallback
+    if jobs and not hosted_fallback:
+        h_st, _, _ = await http.request_raw("HEAD", board_url, follow_redirects=True)
+        if h_st == 404:
+            use_embed_links = True
 
-    jobs = data.get("jobs") or data.get("jobPostings") or []
     extracted = []
     now_iso = datetime.now(timezone.utc).isoformat()
 
     for j in jobs:
+        if not isinstance(j, dict):
+            continue
         loc_val = j.get("location") or j.get("locationName") or ""
-        loc_str = loc_val.get("name", "") if isinstance(loc_val, dict) else str(loc_val)
-        addr_val = j.get("address") or ""
-        addr = addr_val.get("addressLocality", "") if isinstance(addr_val, dict) else str(addr_val)
+        primary_loc = loc_val.get("name", "") if isinstance(loc_val, dict) else str(loc_val or "")
+        sec_locs = [
+            str(s.get("location") or "").strip()
+            for s in (j.get("secondaryLocations") or [])
+            if isinstance(s, dict) and s.get("location")
+        ]
+        all_locs = [x for x in [primary_loc.strip(), *sec_locs] if x]
+        loc_str = "; ".join(dict.fromkeys(all_locs))
+
+        addr_obj = j.get("address") or {}
+        postal = addr_obj.get("postalAddress", addr_obj) if isinstance(addr_obj, dict) else {}
+        if not isinstance(postal, dict):
+            postal = {}
+        addr_country = str(postal.get("addressCountry") or "").strip()
+        addr_city = str(postal.get("addressLocality") or "").strip()
+
         is_remote = bool(j.get("isRemote"))
-        workplace = "Remote" if is_remote else (j.get("workplaceType") or "")
+        workplace = "Remote" if is_remote else str(j.get("workplaceType") or "")
 
         dept_val = j.get("department") or j.get("team") or ""
-        dept_str = dept_val.get("name", "") if isinstance(dept_val, dict) else str(dept_val)
+        dept_str = dept_val.get("name", "") if isinstance(dept_val, dict) else str(dept_val or "")
         emp_val = j.get("employmentType", "")
-        emp_str = emp_val.get("name", "") if isinstance(emp_val, dict) else str(emp_val)
+        emp_str = emp_val.get("name", "") if isinstance(emp_val, dict) else str(emp_val or "")
 
         pub_at = j.get("publishedAt") or ""
-        content_raw = (j.get("descriptionPlain") or j.get("descriptionHtml", "")) if full_content else ""
+        # Prefer descriptionHtml over descriptionPlain to preserve headings & bullet structure
+        content_raw = (j.get("descriptionHtml") or j.get("descriptionPlain") or "") if full_content else ""
+        apply_u = j.get("applyUrl") or j.get("jobUrl") or ""
+        if use_embed_links and apply_u and "?" not in apply_u:
+            apply_u += "?embed=js"
 
-        extracted.append({
+        sal_min, sal_max, sal_curr, sal_per, sal_sum = _ashby_parse_comp(j.get("compensation"))
+        rec: Dict[str, Any] = {
             "job_id": f"ashby_{slug}_{j.get('id')}",
             "platform": "ashby",
             "company_name": company_name,
             "company_slug": slug,
-            "title": j.get("title", "").strip(),
-            "location": loc_str.strip(),
-            "is_us": 1 if (is_us_location(loc_str, extra_text=j.get("title", "")) or is_us_location(addr, extra_text=j.get("title", "")) or is_remote) else 0,
-            "apply_url": j.get("applyUrl") or j.get("jobUrl", ""),
+            "title": (j.get("title") or "").strip(),
+            "location": loc_str,
+            "is_us": 1 if _is_us_job(loc_str, extra_text=f"{j.get('title', '')} {addr_city}", country_code=addr_country) else 0,
+            "apply_url": apply_u,
             "department": dept_str,
             "office": workplace,
             "work_mode": workplace,
@@ -912,134 +1202,270 @@ async def extract_ashby(http: AsyncHTTPClient, slug: str, full_content: bool) ->
             "raw_timestamp": str(pub_at),
             "content": clean_html(content_raw) if full_content else "",
             "extracted_at": now_iso,
-        })
+        }
+        if sal_min is not None or sal_max is not None:
+            rec["salary_min"] = sal_min
+            rec["salary_max"] = sal_max
+            if sal_curr:
+                rec["salary_currency"] = sal_curr
+            if sal_per:
+                rec["salary_period"] = sal_per
+        if sal_sum:
+            rec["salary"] = sal_sum
+        extracted.append(rec)
     return status, extracted
 
 
 async def extract_smartrecruiters(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings"
-    status, data = await http.get_json(url)
-    if status != 200 or not isinstance(data, dict):
-        return status, []
-
-    jobs = data.get("content") or []
-    extracted = []
+    base_url = f"https://api.smartrecruiters.com/v1/companies/{quote(slug, safe='')}/postings"
+    extracted: List[Dict[str, Any]] = []
+    seen_ids: set = set()
     now_iso = datetime.now(timezone.utc).isoformat()
+    offset = 0
+    page_limit = 100
+    max_pages = 20  # up to 2,000 postings per board
+    first_status = 0
 
-    for j in jobs:
-        loc_obj = j.get("location") or {}
-        c_code = (loc_obj.get("country") or "").upper()
-        loc_str = ", ".join(filter(None, [loc_obj.get("city"), loc_obj.get("region"), c_code]))
+    for page_idx in range(max_pages):
+        status, data = await http.get_json(f"{base_url}?limit={page_limit}&offset={offset}")
+        if page_idx == 0:
+            first_status = status
+        if status != 200 or not isinstance(data, dict):
+            break
+        jobs = data.get("content") or []
+        if not jobs:
+            break
+        for j in jobs:
+            if not isinstance(j, dict):
+                continue
+            job_id = str(j.get("id") or j.get("uuid") or "")
+            if not job_id or job_id in seen_ids:
+                continue
+            seen_ids.add(job_id)
+            loc_obj = j.get("location") or {}
+            c_code = str(loc_obj.get("country") or "").upper()
+            if c_code == "REMOTE":
+                c_code = ""
+            loc_str = ", ".join(filter(None, [loc_obj.get("city"), loc_obj.get("region"), c_code]))
+            is_rem = loc_obj.get("remote") is True or str(loc_obj.get("country") or "").lower() == "remote"
+            is_hyb = loc_obj.get("hybrid") is True
+            work_mode = "Hybrid" if (is_hyb and not is_rem) else ("Remote" if (is_rem and not is_hyb) else ("Onsite" if loc_obj.get("remote") is False and loc_obj.get("hybrid") is False else ""))
 
-        comp_name = (j.get("company") or {}).get("name") or slug.replace("-", " ").title()
-        rel_date = j.get("releasedDate") or ""
-        job_id = j.get("id") or j.get("uuid")
-
-        extracted.append({
-            "job_id": f"smartrecruiters_{slug}_{job_id}",
-            "platform": "smartrecruiters",
-            "company_name": comp_name,
-            "company_slug": slug,
-            "title": j.get("name", "").strip(),
-            "location": loc_str.strip(),
-            "is_us": 1 if (c_code == "US" or is_us_location(loc_str, extra_text=j.get("name", ""))) else 0,
-            "apply_url": f"https://jobs.smartrecruiters.com/{slug}/{job_id}",
-            "department": (j.get("department") or {}).get("label", ""),
-            "office": "",
-            "employment_type": (j.get("typeOfEmployment") or {}).get("label", ""),
-            "posted_at": parse_to_iso(rel_date),
-            "updated_at": parse_to_iso(rel_date),
-            "raw_timestamp": str(rel_date),
-            "content": "",
-            "extracted_at": now_iso,
-        })
-    return status, extracted
+            comp_name = (j.get("company") or {}).get("name") or slug.replace("-", " ").title()
+            dept = (j.get("department") or {}).get("label") or (j.get("function") or {}).get("label") or ""
+            rel_date = j.get("releasedDate") or ""
+            extracted.append({
+                "job_id": f"smartrecruiters_{slug}_{job_id}",
+                "platform": "smartrecruiters",
+                "company_name": comp_name,
+                "company_slug": slug,
+                "title": (j.get("name") or "").strip(),
+                "location": loc_str.strip(),
+                "is_us": 1 if _is_us_job(loc_str, extra_text=j.get("name", ""), country_code=c_code) else 0,
+                "apply_url": f"https://jobs.smartrecruiters.com/{slug}/{job_id}",
+                "department": dept,
+                "office": work_mode,
+                "work_mode": work_mode,
+                "employment_type": (j.get("typeOfEmployment") or {}).get("label", ""),
+                "posted_at": parse_to_iso(rel_date),
+                "updated_at": parse_to_iso(rel_date),
+                "raw_timestamp": str(rel_date),
+                "content": "",
+                "extracted_at": now_iso,
+            })
+        if len(jobs) < page_limit:
+            break
+        offset += page_limit
+    return (200 if extracted or first_status == 200 else first_status), extracted
 
 
 async def extract_workable(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://apply.workable.com/api/v1/widget/accounts/{slug}"
+    url = f"https://apply.workable.com/api/v1/widget/accounts/{quote(slug, safe='')}"
+    if full_content:
+        url += "?details=true"
     status, data = await http.get_json(url)
     if status != 200 or not isinstance(data, dict):
         return status, []
 
     company_name = data.get("name") or slug.replace("-", " ").title()
     jobs = data.get("jobs") or []
-    extracted = []
+    by_id: Dict[str, Dict[str, Any]] = {}
+    conflicting_modes: set = set()
     now_iso = datetime.now(timezone.utc).isoformat()
 
     for j in jobs:
-        loc_str = ", ".join(filter(None, [j.get("city"), j.get("state"), j.get("country")]))
-        is_tele = bool(j.get("telecommuting"))
-        shortcode = j.get("shortcode") or j.get("code") or j.get("id")
-
+        if not isinstance(j, dict):
+            continue
+        shortcode = str(j.get("shortcode") or j.get("code") or j.get("id") or "")
+        if not shortcode:
+            continue
+        # Structured locations[] array (with ?details=true) or fallback flat fields
+        loc_parts_list: List[str] = []
+        raw_locs = j.get("locations")
+        if isinstance(raw_locs, list) and raw_locs:
+            for lp in raw_locs:
+                if isinstance(lp, dict) and not lp.get("hidden"):
+                    s = ", ".join(filter(None, [lp.get("city"), lp.get("region") or lp.get("state"), lp.get("country")]))
+                    if s:
+                        loc_parts_list.append(s)
+        if not loc_parts_list:
+            flat = ", ".join(filter(None, [j.get("city"), j.get("state"), j.get("country")]))
+            if flat:
+                loc_parts_list.append(flat)
+        loc_str = " | ".join(dict.fromkeys(loc_parts_list))
+        cc = str(j.get("countryCode") or "").strip().upper()
+        if not cc and str(j.get("country") or "").strip().lower() in ("united states", "us", "usa"):
+            cc = "US"
+        is_tele = bool(j.get("telecommuting")) or bool(j.get("remote"))
+        wp = str(j.get("workplace") or "").strip()
+        work_mode = wp.title() if wp else ("Remote" if is_tele else "")
         pub_on = j.get("published_on") or j.get("created_at") or ""
-        extracted.append({
+        desc_parts = [str(j.get(k) or "").strip() for k in ("description", "requirements", "benefits") if j.get(k)]
+        content_raw = "\n\n".join(dict.fromkeys(desc_parts)) if (full_content and desc_parts) else ""
+        dept_val = j.get("department") or ""
+        dept_str = dept_val if isinstance(dept_val, str) else ", ".join(str(x) for x in dept_val if x) if isinstance(dept_val, list) else str(dept_val)
+
+        if shortcode in by_id:
+            ex = by_id[shortcode]
+            if not ex["content"] and content_raw:
+                ex["content"] = clean_html(content_raw)
+            if loc_str:
+                merged_locs = dict.fromkeys([x for x in (ex["location"] + " | " + loc_str).split(" | ") if x])
+                ex["location"] = " | ".join(merged_locs)
+                if _is_us_job(loc_str, extra_text=ex["title"], country_code=cc):
+                    ex["is_us"] = 1
+            if shortcode not in conflicting_modes and work_mode:
+                if not ex["work_mode"]:
+                    ex["work_mode"] = work_mode
+                    ex["office"] = work_mode
+                elif ex["work_mode"].lower() != work_mode.lower():
+                    ex["work_mode"] = ""
+                    ex["office"] = ""
+                    conflicting_modes.add(shortcode)
+            continue
+
+        by_id[shortcode] = {
             "job_id": f"workable_{slug}_{shortcode}",
             "platform": "workable",
             "company_name": company_name,
             "company_slug": slug,
-            "title": j.get("title", "").strip(),
-            "location": loc_str.strip(),
-            "is_us": 1 if (j.get("country") in ("United States", "US") or is_us_location(loc_str, extra_text=j.get("title", "")) or is_tele) else 0,
+            "title": (j.get("title") or "").strip(),
+            "location": loc_str,
+            "is_us": 1 if _is_us_job(loc_str, extra_text=j.get("title", ""), country_code=cc) else 0,
             "apply_url": j.get("application_url") or j.get("url") or f"https://apply.workable.com/{slug}/j/{shortcode}/",
-            "department": j.get("department", ""),
-            "office": "Remote" if is_tele else "",
-            "employment_type": j.get("employment_type", ""),
+            "department": dept_str,
+            "office": work_mode,
+            "work_mode": work_mode,
+            "employment_type": str(j.get("employment_type") or j.get("type") or ""),
             "posted_at": parse_to_iso(pub_on),
             "updated_at": parse_to_iso(pub_on),
             "raw_timestamp": str(pub_on),
-            "content": "",
+            "content": clean_html(content_raw) if content_raw else "",
             "extracted_at": now_iso,
-        })
-    return status, extracted
+        }
+    return status, list(by_id.values())
 
 
 async def extract_recruitee(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://{slug}.recruitee.com/api/offers"
-    status, data = await http.get_json(url)
-    if status != 200 or not isinstance(data, dict):
+    raw_slug = (slug or "").strip().rstrip("/")
+    if raw_slug.startswith(("http://", "https://")):
+        api_url = raw_slug if raw_slug.endswith("/api/offers") else f"{raw_slug}/api/offers"
+        host_label = (urlparse(raw_slug).hostname or raw_slug).lower()
+    else:
+        api_url = f"https://{raw_slug}.recruitee.com/api/offers"
+        host_label = raw_slug
+
+    status, body_text, _ = await http.request_raw("GET", api_url, headers={"Accept": "application/json"})
+    if status == 403 and "Public API disabled" in (body_text or ""):
+        return 404, []
+    if status != 200 or not body_text:
         return status, []
+    try:
+        data = json.loads(body_text)
+    except ValueError:
+        return 0, []
+    if not isinstance(data, dict):
+        return 0, []
 
     offers = data.get("offers") or []
+    # Check closed careers site redirect (careers_not_hosted)
+    if offers:
+        site_url = api_url.removesuffix("/api/offers") + "/"
+        r_st, _, r_hdrs = await http.request_raw("HEAD", site_url, follow_redirects=False)
+        if r_st in (301, 302, 303, 307, 308) and "careers_not_hosted" in r_hdrs.get("location", ""):
+            return 404, []
+
     extracted = []
     now_iso = datetime.now(timezone.utc).isoformat()
 
     for o in offers:
-        loc_str = ", ".join(filter(None, [o.get("city"), o.get("country_code")])) or o.get("location", "")
-        comp_name = o.get("company_name") or slug.replace("-", " ").title()
+        if not isinstance(o, dict):
+            continue
+        loc_str = o.get("location") if isinstance(o.get("location"), str) and o.get("location").strip() else ", ".join(filter(None, [o.get("city"), o.get("state_code"), o.get("country_code")]))
+        cc = str(o.get("country_code") or "").strip().upper()
+        if not cc and isinstance(o.get("locations"), list):
+            codes = {str(l.get("country_code")).strip().upper() for l in o["locations"] if isinstance(l, dict) and l.get("country_code")}
+            if len(codes) == 1:
+                cc = next(iter(codes))
+        comp_name = o.get("company_name") or host_label.replace("-", " ").title()
         is_remote = bool(o.get("remote"))
         workplace = "Remote" if is_remote else ("Hybrid" if o.get("hybrid") else "")
 
         pub_at = o.get("published_at") or o.get("created_at") or ""
         updated_at = o.get("updated_at") or ""
-        content_raw = o.get("description", "") if full_content else ""
+        desc_parts = [str(o.get(k) or "").strip() for k in ("description", "requirements") if o.get(k)]
+        content_raw = "\n\n".join(desc_parts) if (full_content and desc_parts) else ""
+        sal_obj = o.get("salary") if isinstance(o.get("salary"), dict) else {}
 
-        extracted.append({
-            "job_id": f"recruitee_{slug}_{o.get('id')}",
+        rec: Dict[str, Any] = {
+            "job_id": f"recruitee_{host_label}_{o.get('id')}",
             "platform": "recruitee",
             "company_name": comp_name,
-            "company_slug": slug,
-            "title": o.get("title", "").strip(),
-            "location": loc_str.strip(),
-            "is_us": 1 if (is_us_location(loc_str, extra_text=o.get("title", "")) or o.get("country_code") in ("US", "USA") or is_remote) else 0,
+            "company_slug": host_label,
+            "title": (o.get("title") or "").strip(),
+            "location": str(loc_str or "").strip(),
+            "is_us": 1 if _is_us_job(loc_str, extra_text=o.get("title", ""), country_code=cc) else 0,
             "apply_url": o.get("careers_apply_url") or o.get("careers_url", ""),
-            "department": o.get("department", ""),
+            "department": o.get("department") or o.get("department_name") or "",
             "office": workplace,
-            "employment_type": o.get("employment_type_code", ""),
+            "work_mode": workplace,
+            "employment_type": o.get("employment_type_code") or o.get("employment_type") or "",
             "posted_at": parse_to_iso(pub_at),
             "updated_at": parse_to_iso(updated_at),
             "raw_timestamp": str(pub_at),
-            "content": clean_html(content_raw) if full_content else "",
+            "content": clean_html(content_raw) if content_raw else "",
             "extracted_at": now_iso,
-        })
+        }
+        if sal_obj.get("min") is not None or sal_obj.get("max") is not None:
+            rec["salary_min"] = sal_obj.get("min")
+            rec["salary_max"] = sal_obj.get("max")
+            if sal_obj.get("currency"):
+                rec["salary_currency"] = str(sal_obj["currency"]).upper()
+        extracted.append(rec)
     return status, extracted
 
 
 async def extract_breezy(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
     url = f"https://{slug}.breezy.hr/json"
-    status, data = await http.get_json(url)
-    if status != 200 or not isinstance(data, list):
+    status = 0
+    body_text = ""
+    # Breezy redirects dead tenants (302 -> breezy.hr) and 403-rate-limits bursty traffic.
+    for attempt in range(2):
+        status, body_text, _ = await http.request_raw("GET", url, headers={"Accept": "application/json"}, follow_redirects=False)
+        if status in (301, 302, 303, 307, 308):
+            return 404, []
+        if status == 403 and attempt == 0:
+            await asyncio.sleep(1.5)
+            continue
+        break
+    if status != 200 or not body_text:
         return status, []
+    try:
+        data = json.loads(body_text)
+    except ValueError:
+        return 0, []
+    if not isinstance(data, list):
+        return 0, []
 
     company_name = slug.replace("-", " ").title()
     extracted = []
@@ -1048,11 +1474,37 @@ async def extract_breezy(http: AsyncHTTPClient, slug: str, full_content: bool) -
     for j in data:
         if not isinstance(j, dict):
             continue
-        loc_obj = j.get("location") or {}
-        loc_str = loc_obj.get("name", "") if isinstance(loc_obj, dict) else str(loc_obj)
+        # Multi-location array preferred when present
+        loc_labels: List[str] = []
+        cc = ""
+        work_mode = ""
+        raw_locs = j.get("locations")
+        loc_records = [lp for lp in raw_locs if isinstance(lp, dict)] if isinstance(raw_locs, list) else []
+        primary_loc = j.get("location") if isinstance(j.get("location"), dict) else {}
+        if not loc_records and primary_loc:
+            loc_records = [primary_loc]
+        for lp in loc_records:
+            nm = str(lp.get("name") or "").strip()
+            if not nm:
+                st_o = lp.get("state") if isinstance(lp.get("state"), dict) else {}
+                co_o = lp.get("country") if isinstance(lp.get("country"), dict) else {}
+                nm = ", ".join(filter(None, [lp.get("city"), st_o.get("name") or st_o.get("id"), co_o.get("name")]))
+            if nm:
+                loc_labels.append(nm)
+            if not cc and isinstance(lp.get("country"), dict) and lp["country"].get("id"):
+                cc = str(lp["country"]["id"]).strip().upper()
+            rd = lp.get("remote_details") if isinstance(lp.get("remote_details"), dict) else (primary_loc.get("remote_details") if isinstance(primary_loc.get("remote_details"), dict) else {})
+            rv = str(rd.get("value") or "").strip().lower()
+            if rv in ("remote", "remote-location"):
+                work_mode = "Remote"
+            elif rv == "hybrid" and not work_mode:
+                work_mode = "Hybrid"
+            elif lp.get("is_remote") is True and not work_mode:
+                work_mode = "Remote"
+        loc_str = "; ".join(dict.fromkeys(loc_labels))
+
         type_obj = j.get("type") or {}
         emp_type = type_obj.get("name", "") if isinstance(type_obj, dict) else str(type_obj)
-
         comp_obj = j.get("company")
         if isinstance(comp_obj, dict):
             comp_name = comp_obj.get("name") or company_name
@@ -1060,33 +1512,43 @@ async def extract_breezy(http: AsyncHTTPClient, slug: str, full_content: bool) -
             comp_name = comp_obj.strip()
         else:
             comp_name = company_name
-
         dept_obj = j.get("department")
         dept_str = dept_obj.get("name", "") if isinstance(dept_obj, dict) else str(dept_obj or "")
 
         pub_date = j.get("published_date") or ""
         job_id = j.get("id") or j.get("friendly_id")
         content_raw = j.get("description", "") if full_content else ""
-
-        extracted.append({
+        rec: Dict[str, Any] = {
             "job_id": f"breezy_{slug}_{job_id}",
             "platform": "breezy",
             "company_name": comp_name,
             "company_slug": slug,
-            "title": j.get("name", "").strip(),
-            "location": loc_str.strip(),
-            "is_us": 1 if is_us_location(loc_str, extra_text=j.get("name", "")) else 0,
+            "title": (j.get("name") or "").strip(),
+            "location": loc_str,
+            "is_us": 1 if _is_us_job(loc_str, extra_text=j.get("name", ""), country_code=cc) else 0,
             "apply_url": j.get("url", ""),
             "department": dept_str,
-            "office": "",
+            "office": work_mode,
+            "work_mode": work_mode,
             "employment_type": emp_type,
             "posted_at": parse_to_iso(pub_date),
             "updated_at": parse_to_iso(pub_date),
             "raw_timestamp": str(pub_date),
             "content": clean_html(content_raw) if full_content else "",
             "extracted_at": now_iso,
-        })
+        }
+        if j.get("salary"):
+            rec["salary"] = str(j["salary"]).strip()
+        extracted.append(rec)
     return status, extracted
+
+
+_RIPPLING_EMP_MAP = {
+    "SALARIED_FT": "FULL_TIME", "HOURLY_FT": "FULL_TIME", "FULL_TIME": "FULL_TIME",
+    "SALARIED_PT": "PART_TIME", "HOURLY_PT": "PART_TIME", "PART_TIME": "PART_TIME",
+    "CONTRACTOR": "CONTRACT", "CONTRACT": "CONTRACT",
+    "TEMPORARY": "TEMPORARY", "INTERN": "INTERN", "INTERNSHIP": "INTERN",
+}
 
 
 async def extract_rippling(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
@@ -1095,10 +1557,10 @@ async def extract_rippling(http: AsyncHTTPClient, slug: str, full_content: bool)
     now_iso = datetime.now(timezone.utc).isoformat()
     seen_ids = set()
 
-    # Primary: Rippling public ATS v2 API (ats.rippling.com is Cloudflare-blocked; api.rippling.com works cleanly).
+    # Primary: Rippling public ATS v2 API (paginated; ats.rippling.com is Cloudflare-blocked).
     page = 0
     v2_status = 0
-    while page < 10:
+    while page < 20:
         url_v2 = f"https://api.rippling.com/platform/api/ats/v2/board/{slug}/jobs?page={page}&pageSize=100"
         st, data = await http.get_json(url_v2)
         if page == 0:
@@ -1118,11 +1580,16 @@ async def extract_rippling(http: AsyncHTTPClient, slug: str, full_content: bool)
             locs = j.get("locations") or []
             loc_labels = [str(l.get("name") or "").strip() for l in locs if isinstance(l, dict) and l.get("name")]
             loc_str = "; ".join(dict.fromkeys(loc_labels))
-            cc_us = any(str(l.get("countryCode") or "").upper() == "US" for l in locs if isinstance(l, dict))
+            ccs = {str(l.get("countryCode") or "").upper() for l in locs if isinstance(l, dict) and l.get("countryCode")}
+            cc = "US" if "US" in ccs else (next(iter(ccs)) if len(ccs) == 1 else "")
             wt_raw = next((str(l.get("workplaceType") or "").upper() for l in locs if isinstance(l, dict) and l.get("workplaceType")), "")
             office = {"REMOTE": "Remote", "HYBRID": "Hybrid", "ON_SITE": "Onsite", "ONSITE": "Onsite"}.get(wt_raw, "")
             dept_obj = j.get("department") or {}
             dept = (dept_obj.get("displayName") or dept_obj.get("name") or dept_obj.get("label") or "") if isinstance(dept_obj, dict) else ""
+            emp_obj = j.get("employmentType") or {}
+            emp_label = str((emp_obj.get("label") if isinstance(emp_obj, dict) else emp_obj) or "").strip()
+            emp_type = _RIPPLING_EMP_MAP.get(emp_label.upper(), emp_label)
+            created = j.get("createdOn") or j.get("createdAt") or ""
             title = (j.get("name") or "").strip()
             extracted.append({
                 "job_id": f"rippling_{slug}_{jid}",
@@ -1131,14 +1598,15 @@ async def extract_rippling(http: AsyncHTTPClient, slug: str, full_content: bool)
                 "company_slug": slug,
                 "title": title,
                 "location": loc_str,
-                "is_us": 1 if (cc_us or is_us_location(loc_str, extra_text=title)) else 0,
+                "is_us": 1 if _is_us_job(loc_str, extra_text=title, country_code=cc) else 0,
                 "apply_url": j.get("url") or f"https://ats.rippling.com/{slug}/jobs/{jid}",
                 "department": dept,
                 "office": office,
-                "employment_type": "",
-                "posted_at": "",
+                "work_mode": office,
+                "employment_type": emp_type,
+                "posted_at": parse_to_iso(created),
                 "updated_at": "",
-                "raw_timestamp": "",
+                "raw_timestamp": str(created),
                 "content": "",
                 "extracted_at": now_iso,
             })
@@ -1150,7 +1618,7 @@ async def extract_rippling(http: AsyncHTTPClient, slug: str, full_content: bool)
     if v2_status == 200:
         return 200, extracted
 
-    # Fallback: Rippling public ATS v1 API on api.rippling.com (returns full list in one call).
+    # Fallback: Rippling public ATS v1 API (returns full list in one call).
     url = f"https://api.rippling.com/platform/api/ats/v1/board/{slug}/jobs"
     status, data = await http.get_json(url)
     if status != 200 or not isinstance(data, list):
@@ -1166,6 +1634,10 @@ async def extract_rippling(http: AsyncHTTPClient, slug: str, full_content: bool)
         work_loc = (j.get("workLocation") or {}).get("label", "") if isinstance(j.get("workLocation"), dict) else ""
         dept_obj = j.get("department") or {}
         dept = (dept_obj.get("name") or dept_obj.get("label") or "") if isinstance(dept_obj, dict) else ""
+        emp_obj = j.get("employmentType") or {}
+        emp_label = str((emp_obj.get("label") if isinstance(emp_obj, dict) else emp_obj) or "").strip()
+        emp_type = _RIPPLING_EMP_MAP.get(emp_label.upper(), emp_label)
+        created = j.get("createdAt") or j.get("created_at") or ""
         title = (j.get("name") or "").strip()
         extracted.append({
             "job_id": f"rippling_{slug}_{jid}",
@@ -1174,93 +1646,298 @@ async def extract_rippling(http: AsyncHTTPClient, slug: str, full_content: bool)
             "company_slug": slug,
             "title": title,
             "location": work_loc.strip(),
-            "is_us": 1 if is_us_location(work_loc, extra_text=title) else 0,
+            "is_us": 1 if _is_us_job(work_loc, extra_text=title) else 0,
             "apply_url": j.get("url") or f"https://ats.rippling.com/{slug}/jobs/{jid}",
             "department": dept,
             "office": "",
-            "employment_type": "",
-            "posted_at": "",
+            "employment_type": emp_type,
+            "posted_at": parse_to_iso(created),
             "updated_at": "",
-            "raw_timestamp": "",
+            "raw_timestamp": str(created),
             "content": "",
             "extracted_at": now_iso,
         })
     return status, extracted
+
+
+_BHR_DEPT_BLOCK_RE = re.compile(
+    r'<li\s+id="bhrDepartmentID_\d+"[^>]*class="BambooHR-ATS-Department-Item"[^>]*>(?P<body>.*?)(?=<li\s+id="bhrDepartmentID_|\Z)',
+    re.DOTALL | re.IGNORECASE,
+)
+_BHR_DEPT_NAME_RE = re.compile(
+    r'<div[^>]*class="BambooHR-ATS-Department-Header"[^>]*>\s*(?P<name>[^<]+?)\s*</div>',
+    re.DOTALL | re.IGNORECASE,
+)
+_BHR_POS_RE = re.compile(
+    r'<li\s+id="bhrPositionID_(?P<id>\d+)"[^>]*class="BambooHR-ATS-Jobs-Item"[^>]*>(?P<body>.*?)</li>',
+    re.DOTALL | re.IGNORECASE,
+)
+_BHR_POS_LINK_RE = re.compile(r'<a[^>]+href="(?P<href>[^"]+)"[^>]*>\s*(?P<title>.*?)\s*</a>', re.DOTALL | re.IGNORECASE)
+_BHR_POS_LOC_RE = re.compile(r'<span[^>]*class="BambooHR-ATS-Location"[^>]*>\s*(?P<loc>[^<]+?)\s*</span>', re.IGNORECASE)
 
 
 async def extract_bamboohr(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://{slug}.bamboohr.com/careers/list"
-    status, data = await http.get_json(url)
-    if status != 200 or not isinstance(data, dict):
-        return status, []
-
-    jobs = data.get("result") or []
     company_name = slug.replace("-", " ").title()
-    extracted = []
     now_iso = datetime.now(timezone.utc).isoformat()
+    extracted: List[Dict[str, Any]] = []
+    seen_ids: set = set()
 
-    for j in jobs:
-        loc_obj = j.get("location") or {}
-        loc_str = ", ".join(filter(None, [loc_obj.get("city"), loc_obj.get("state")]))
-        is_remote = bool(j.get("isRemote"))
-        job_id = j.get("id")
+    # Primary: /jobs/embed2.php (supports both legacy HTML widget and Oct 2026 JSON rollout;
+    # old /careers/list endpoint was deprecated in 2024 and 404s on many tenants).
+    w_url = f"https://{slug}.bamboohr.com/jobs/embed2.php"
+    status, body = await http.get_text(w_url)
+    if status == 200 and body:
+        stripped = body.lstrip()
+        parsed_json = None
+        if stripped.startswith("{"):
+            try:
+                parsed_json = json.loads(stripped)
+            except ValueError:
+                parsed_json = None
+        if isinstance(parsed_json, dict) and isinstance(parsed_json.get("departments"), list):
+            for dept in parsed_json["departments"]:
+                if not isinstance(dept, dict):
+                    continue
+                dept_name = re.sub(r"\s+", " ", str(dept.get("label") or "")).strip()
+                for pos in dept.get("positions") or []:
+                    if not isinstance(pos, dict):
+                        continue
+                    jid = str(pos.get("id") or "").strip()
+                    title = re.sub(r"\s+", " ", str(pos.get("name") or "")).strip()
+                    if not jid or not title or jid in seen_ids:
+                        continue
+                    seen_ids.add(jid)
+                    raw_u = str(pos.get("url") or "").strip()
+                    apply_u = raw_u if raw_u.startswith(("http://", "https://")) else f"https://{slug}.bamboohr.com/careers/{jid}"
+                    loc_str = str(pos.get("location") or "").strip()
+                    extracted.append({
+                        "job_id": f"bamboohr_{slug}_{jid}",
+                        "platform": "bamboohr",
+                        "company_name": company_name,
+                        "company_slug": slug,
+                        "title": title,
+                        "location": loc_str,
+                        "is_us": 1 if _is_us_job(loc_str, extra_text=title) else 0,
+                        "apply_url": apply_u,
+                        "department": dept_name,
+                        "office": "",
+                        "employment_type": "",
+                        "posted_at": "",
+                        "updated_at": "",
+                        "raw_timestamp": "",
+                        "content": "",
+                        "extracted_at": now_iso,
+                    })
+        else:
+            def _parse_pos(jid: str, pos_body: str, dept_name: str) -> None:
+                if jid in seen_ids:
+                    return
+                lm = _BHR_POS_LINK_RE.search(pos_body)
+                if not lm:
+                    return
+                title = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", lm.group("title")))).strip()
+                if not title:
+                    return
+                seen_ids.add(jid)
+                href = html.unescape(lm.group("href")).strip()
+                apply_u = href if href.startswith("http") else (f"https:{href}" if href.startswith("//") else f"https://{slug}.bamboohr.com{href}")
+                loc_m = _BHR_POS_LOC_RE.search(pos_body)
+                loc_str = html.unescape(loc_m.group("loc")).strip() if loc_m else ""
+                extracted.append({
+                    "job_id": f"bamboohr_{slug}_{jid}",
+                    "platform": "bamboohr",
+                    "company_name": company_name,
+                    "company_slug": slug,
+                    "title": title,
+                    "location": loc_str,
+                    "is_us": 1 if _is_us_job(loc_str, extra_text=title) else 0,
+                    "apply_url": apply_u,
+                    "department": dept_name,
+                    "office": "",
+                    "employment_type": "",
+                    "posted_at": "",
+                    "updated_at": "",
+                    "raw_timestamp": "",
+                    "content": "",
+                    "extracted_at": now_iso,
+                })
 
-        extracted.append({
-            "job_id": f"bamboohr_{slug}_{job_id}",
-            "platform": "bamboohr",
-            "company_name": company_name,
-            "company_slug": slug,
-            "title": j.get("jobOpeningName", "").strip(),
-            "location": loc_str.strip(),
-            "is_us": 1 if (is_us_location(loc_str, extra_text=j.get("jobOpeningName", "")) or is_remote) else 0,
-            "apply_url": f"https://{slug}.bamboohr.com/careers/{job_id}",
-            "department": j.get("departmentLabel", ""),
-            "office": "Remote" if is_remote else "",
-            "employment_type": j.get("employmentType", ""),
-            "posted_at": "",
-            "updated_at": "",
-            "raw_timestamp": "",
-            "content": "",
-            "extracted_at": now_iso,
-        })
+            consumed = 0
+            for dm in _BHR_DEPT_BLOCK_RE.finditer(body):
+                consumed = dm.end()
+                d_body = dm.group("body")
+                dnm = _BHR_DEPT_NAME_RE.search(d_body)
+                dept_name = re.sub(r"\s+", " ", html.unescape(dnm.group("name"))).strip() if dnm else ""
+                for pm in _BHR_POS_RE.finditer(d_body):
+                    _parse_pos(pm.group("id"), pm.group("body"), dept_name)
+            for pm in _BHR_POS_RE.finditer(body, pos=consumed):
+                _parse_pos(pm.group("id"), pm.group("body"), "")
+    else:
+        # Fallback: legacy /careers/list JSON
+        l_st, data = await http.get_json(f"https://{slug}.bamboohr.com/careers/list")
+        if l_st != 200 or not isinstance(data, dict):
+            return (l_st or status), []
+        status = 200
+        for j in data.get("result") or []:
+            if not isinstance(j, dict):
+                continue
+            jid = str(j.get("id") or "")
+            if not jid or jid in seen_ids:
+                continue
+            seen_ids.add(jid)
+            loc_obj = j.get("location") or {}
+            loc_str = ", ".join(filter(None, [loc_obj.get("city"), loc_obj.get("state")]))
+            is_rem = bool(j.get("isRemote"))
+            title = (j.get("jobOpeningName") or "").strip()
+            extracted.append({
+                "job_id": f"bamboohr_{slug}_{jid}",
+                "platform": "bamboohr",
+                "company_name": company_name,
+                "company_slug": slug,
+                "title": title,
+                "location": loc_str.strip(),
+                "is_us": 1 if _is_us_job(loc_str, extra_text=title) else 0,
+                "apply_url": f"https://{slug}.bamboohr.com/careers/{jid}",
+                "department": j.get("departmentLabel", ""),
+                "office": "Remote" if is_rem else "",
+                "work_mode": "Remote" if is_rem else "",
+                "employment_type": j.get("employmentType", ""),
+                "posted_at": "",
+                "updated_at": "",
+                "raw_timestamp": "",
+                "content": "",
+                "extracted_at": now_iso,
+            })
+
+    # Optional detail enrichment from /careers/{id}/detail (bounded for worker timeout safety).
+    if full_content and extracted:
+        sem = asyncio.Semaphore(8)
+
+        async def _bhr_enrich(rec: Dict[str, Any]) -> None:
+            jid = rec["job_id"].rsplit("_", 1)[-1]
+            d_url = f"https://{slug}.bamboohr.com/careers/{jid}/detail"
+            async with sem:
+                d_st, d_data = await http.get_json(d_url, headers={"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"}, max_retries=1)
+            if d_st != 200 or not isinstance(d_data, dict):
+                return
+            jo = (d_data.get("result") or {}).get("jobOpening") or {}
+            if not isinstance(jo, dict):
+                return
+            if jo.get("description"):
+                rec["content"] = clean_html(str(jo["description"]))[:25_000]
+            if jo.get("employmentStatusLabel"):
+                rec["employment_type"] = str(jo["employmentStatusLabel"]).strip()
+            if jo.get("compensation"):
+                rec["salary"] = str(jo["compensation"]).strip()
+            if jo.get("datePosted"):
+                rec["posted_at"] = parse_to_iso(jo["datePosted"])
+                rec["raw_timestamp"] = str(jo["datePosted"])
+            if jo.get("departmentLabel") and not rec["department"]:
+                rec["department"] = str(jo["departmentLabel"]).strip()
+            loc_o = jo.get("location")
+            if isinstance(loc_o, dict):
+                canon = ", ".join(str(loc_o.get(k) or "").strip() for k in ("city", "state", "addressCountry") if loc_o.get(k))
+                if canon:
+                    rec["location"] = canon
+                    rec["is_us"] = 1 if _is_us_job(canon, extra_text=rec["title"], country_code=str(loc_o.get("addressCountry") or "")) else 0
+            lt = str(jo.get("locationType") or "").strip().lower()
+            if lt in ("1", "true") or "remote" in lt:
+                rec["work_mode"] = "Remote"
+                rec["office"] = "Remote"
+            elif lt == "2":
+                rec["work_mode"] = "Hybrid"
+                rec["office"] = "Hybrid"
+            elif lt == "0":
+                rec["work_mode"] = "Onsite"
+                rec["office"] = "Onsite"
+
+        await asyncio.gather(*(_bhr_enrich(r) for r in extracted[:60]), return_exceptions=True)
+
     return status, extracted
+
+
+_PINPOINT_PERIOD_MAP = {"yearly": "year", "monthly": "month", "weekly": "week", "daily": "day", "hourly": "hour"}
+_PINPOINT_EXTRA_SECTIONS = (
+    ("key_responsibilities", "key_responsibilities_header"),
+    ("skills_knowledge_expertise", "skills_knowledge_expertise_header"),
+    ("benefits", "benefits_header"),
+)
 
 
 async def extract_pinpoint(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
     url = f"https://{slug}.pinpointhq.com/postings.json"
-    status, data = await http.get_json(url)
-    if status != 200 or not isinstance(data, dict):
+    status, body_text, _ = await http.request_raw("GET", url, headers={"Accept": "application/json"}, follow_redirects=False)
+    if status in (301, 302, 303, 307, 308):
+        return 404, []
+    if status != 200 or not body_text:
         return status, []
+    try:
+        data = json.loads(body_text)
+    except ValueError:
+        return 0, []
+    if not isinstance(data, dict):
+        return 0, []
 
     jobs = data.get("data") or []
     company_name = slug.replace("-", " ").title()
     extracted = []
     now_iso = datetime.now(timezone.utc).isoformat()
+    seen_ids: set = set()
 
     for j in jobs:
+        if not isinstance(j, dict):
+            continue
+        jid = str(j.get("id") or "")
+        if not jid or jid in seen_ids:
+            continue
+        seen_ids.add(jid)
         loc_obj = j.get("location") or {}
-        loc_str = loc_obj.get("name", "") if isinstance(loc_obj, dict) else str(loc_obj)
+        loc_str = (loc_obj.get("name") or ", ".join(filter(None, [loc_obj.get("city"), loc_obj.get("province"), loc_obj.get("country")]))) if isinstance(loc_obj, dict) else str(loc_obj)
         dept = ((j.get("job") or {}).get("department") or {}).get("name", "")
-        deadline = j.get("deadline_at") or ""
+        pub_at = j.get("first_published_at") or ""
+        wt_raw = str(j.get("workplace_type") or j.get("workplace_type_text") or "").strip()
+        work_mode = {"remote": "Remote", "hybrid": "Hybrid", "onsite": "Onsite", "on_site": "Onsite", "office": "Onsite"}.get(wt_raw.lower(), wt_raw)
 
-        extracted.append({
-            "job_id": f"pinpoint_{slug}_{j.get('id')}",
+        desc_parts = [str(j.get("description") or "").strip()] if j.get("description") else []
+        if full_content:
+            for body_k, hdr_k in _PINPOINT_EXTRA_SECTIONS:
+                b = str(j.get(body_k) or "").strip()
+                if b:
+                    h = str(j.get(hdr_k) or "").strip()
+                    desc_parts.append(f"<h3>{h}</h3>\n{b}" if h else b)
+        content_raw = "\n\n".join(desc_parts)
+
+        rec: Dict[str, Any] = {
+            "job_id": f"pinpoint_{slug}_{jid}",
             "platform": "pinpoint",
             "company_name": company_name,
             "company_slug": slug,
-            "title": j.get("title", "").strip(),
+            "title": (j.get("title") or "").strip(),
             "location": loc_str.strip(),
-            "is_us": 1 if is_us_location(loc_str, extra_text=j.get("title", "")) else 0,
+            "is_us": 1 if _is_us_job(loc_str, extra_text=j.get("title", ""), country_code=str(loc_obj.get("country") or "") if isinstance(loc_obj, dict) else "") else 0,
             "apply_url": j.get("url", ""),
             "department": dept,
-            "office": j.get("workplace_type_text", ""),
-            "employment_type": j.get("employment_type_text", ""),
-            "posted_at": "",
+            "office": work_mode,
+            "work_mode": work_mode,
+            "employment_type": j.get("employment_type_text") or j.get("employment_type") or "",
+            "posted_at": parse_to_iso(pub_at),
             "updated_at": "",
-            "raw_timestamp": str(deadline),
-            "content": clean_html(j.get("description", "")) if full_content else "",
+            "raw_timestamp": str(pub_at or j.get("deadline_at") or ""),
+            "content": clean_html(content_raw) if (full_content and content_raw) else "",
             "extracted_at": now_iso,
-        })
+        }
+        # Only surface compensation when recruiter explicitly marked it public.
+        if j.get("compensation_visible"):
+            cmin, cmax = j.get("compensation_minimum"), j.get("compensation_maximum")
+            if cmin is not None or cmax is not None:
+                rec["salary_min"] = cmin
+                rec["salary_max"] = cmax
+                if j.get("compensation_currency"):
+                    rec["salary_currency"] = str(j["compensation_currency"]).upper()
+                per = _PINPOINT_PERIOD_MAP.get(str(j.get("compensation_frequency") or "").lower(), "")
+                if per:
+                    rec["salary_period"] = per
+        extracted.append(rec)
     return status, extracted
 
 
@@ -1373,16 +2050,29 @@ def _gem_epoch_sec_to_iso(ts: Any) -> str:
     return ""
 
 
-def _gem_format_locations(locations: Any) -> Tuple[str, bool]:
+def _gem_format_locations(locations: Any) -> Tuple[str, str]:
     if not isinstance(locations, list) or not locations:
-        return "", False
-    is_rem = any(isinstance(loc, dict) and loc.get("isRemote") is True for loc in locations)
-    first = next((loc for loc in locations if isinstance(loc, dict)), {})
-    parts = [str(first.get("city") or "").strip(), str(first.get("isoCountry") or "").strip()]
-    loc_str = ", ".join(p for p in parts if p) or str(first.get("name") or "").strip()
+        return "", ""
+    labels: List[str] = []
+    ccs: set = set()
+    is_rem = False
+    for loc in locations:
+        if not isinstance(loc, dict):
+            continue
+        if loc.get("isRemote") is True:
+            is_rem = True
+        cc = str(loc.get("isoCountry") or "").strip().upper()
+        if cc:
+            ccs.add(cc)
+        parts = [str(loc.get("city") or "").strip(), cc]
+        lbl = ", ".join(p for p in parts if p) or str(loc.get("name") or "").strip()
+        if lbl:
+            labels.append(lbl)
+    loc_str = "; ".join(dict.fromkeys(labels))
     if not loc_str and is_rem:
         loc_str = "Remote"
-    return loc_str, is_rem
+    country_out = "US" if "US" in ccs else (next(iter(ccs)) if len(ccs) == 1 else "")
+    return loc_str, country_out
 
 
 async def extract_gem(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
@@ -1408,6 +2098,10 @@ async def extract_gem(http: AsyncHTTPClient, slug: str, full_content: bool) -> T
         if first.get("errors"):
             return 404, []
         postings = (((first.get("data") or {}).get("oatsExternalJobPostings") or {}).get("jobPostings")) or []
+        if postings:
+            b_st, _, _ = await http.request_raw("HEAD", f"{_GEM_BASE_URL}/{quote(slug_clean, safe='')}", follow_redirects=True)
+            if b_st == 404:
+                return 404, []
         extracted: List[Dict[str, Any]] = []
         id_to_job: Dict[str, Dict[str, Any]] = {}
         for p in postings:
@@ -1417,7 +2111,9 @@ async def extract_gem(http: AsyncHTTPClient, slug: str, full_content: bool) -> T
             title = str(p.get("title") or "").strip()
             if not ext_id or not title:
                 continue
-            loc_str, is_rem = _gem_format_locations(p.get("locations"))
+            raw_locs = p.get("locations")
+            loc_str, cc = _gem_format_locations(raw_locs)
+            is_rem = isinstance(raw_locs, list) and any(isinstance(l, dict) and l.get("isRemote") is True for l in raw_locs)
             job_obj = p.get("job") if isinstance(p.get("job"), dict) else {}
             dept_obj = job_obj.get("department") if isinstance(job_obj.get("department"), dict) else {}
             emp_raw = str(job_obj.get("employmentType") or "").strip()
@@ -1430,7 +2126,7 @@ async def extract_gem(http: AsyncHTTPClient, slug: str, full_content: bool) -> T
                 "company_slug": slug_clean,
                 "title": title,
                 "location": loc_str,
-                "is_us": 1 if (is_rem or is_us_location(loc_str, extra_text=title)) else 0,
+                "is_us": 1 if _is_us_job(loc_str, extra_text=title, country_code=cc) else 0,
                 "apply_url": f"{_GEM_BASE_URL}/{quote(slug_clean, safe='')}/{quote(ext_id, safe='')}",
                 "department": str(dept_obj.get("name") or "").strip(),
                 "office": "Remote" if is_rem else "",
@@ -1515,7 +2211,7 @@ async def extract_gem(http: AsyncHTTPClient, slug: str, full_content: bool) -> T
             "company_slug": slug_clean,
             "title": (j.get("title") or "").strip(),
             "location": loc,
-            "is_us": 1 if (j.get("is_remote") or is_us_location(loc, extra_text=j.get("title", ""))) else 0,
+            "is_us": 1 if _is_us_job(loc, extra_text=j.get("title", "")) else 0,
             "apply_url": j.get("absolute_url") or f"{_GEM_BASE_URL}/{slug_clean}/{job_id}",
             "department": j.get("department") or "",
             "office": "Remote" if j.get("is_remote") else "",
@@ -1563,7 +2259,7 @@ async def extract_dover(http: AsyncHTTPClient, slug: str, full_content: bool) ->
                 "company_slug": slug,
                 "title": (j.get("title") or "").strip(),
                 "location": loc_str,
-                "is_us": 1 if (is_rem or is_us_location(loc_str, extra_text=j.get("title", ""))) else 0,
+                "is_us": 1 if _is_us_job(loc_str, extra_text=j.get("title", "")) else 0,
                 "apply_url": f"https://app.dover.com/apply/{slug}/{jid}",
                 "department": j.get("department") or "",
                 "office": "Remote" if is_rem else "",
@@ -1608,58 +2304,34 @@ async def extract_dover(http: AsyncHTTPClient, slug: str, full_content: bool) ->
     return status, []
 
 
-async def extract_jobvite(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://jobs.jobvite.com/{slug}"
-    status, html = await http.get_text(url)
-    if status != 200 or not html:
-        return status, []
-    company_name = slug.replace("-", " ").title()
-    extracted = []
-    now_iso = datetime.now(timezone.utc).isoformat()
-    ld_jobs = extract_jsonld_job_postings(html)
-    if ld_jobs:
-        for j in ld_jobs:
-            title = j.get("title", "").strip()
-            loc_obj = j.get("jobLocation", {}).get("address", {}) if isinstance(j.get("jobLocation"), dict) else {}
-            loc = f"{loc_obj.get('addressLocality', '')}, {loc_obj.get('addressRegion', '')}".strip(", ")
-            u = j.get("url") or ""
-            jid = u.rstrip("/").split("/")[-1] if u else str(hash(title))
-            date_p = j.get("datePosted") or ""
-            extracted.append({
-                "job_id": f"jobvite_{slug}_{jid}",
-                "platform": "jobvite",
-                "company_name": company_name,
-                "company_slug": slug,
-                "title": title,
-                "location": loc,
-                "is_us": 1 if is_us_location(loc, extra_text=title) else 0,
-                "apply_url": u if u.startswith("http") else f"https://jobs.jobvite.com{u}",
-                "department": "",
-                "office": "",
-                "employment_type": j.get("employmentType") or "",
-                "posted_at": parse_to_iso(date_p),
-                "updated_at": "",
-                "raw_timestamp": str(date_p),
-                "content": clean_html(j.get("description", "")) if full_content else "",
-                "extracted_at": now_iso,
-            })
-        if extracted:
-            return 200, extracted
+_JV_PAGE_RE = re.compile(r"(\d+)\s*-\s*(\d+)\s+of\s+(\d+)", re.I)
+_JV_MAX_PAGES = 25
+_JV_GENERIC_LOC_RE = re.compile(r"^\d+\s+Locations?$", re.I)
+
+
+def _jv_parse_page(html_text: str, slug: str, company_name: str, now_iso: str) -> Tuple[List[Dict[str, Any]], Optional[Tuple[int, int, int]]]:
+    page_jobs: List[Dict[str, Any]] = []
+    seen_p: set = set()
     matches = re.findall(
-        r'<td[^>]*class=[\"\']jv-job-list-name[\"\'][^>]*>\s*<a[^>]*href=[\"\'](/[^/]+/job/([^\"?#]+))[\"\'][^>]*>([^<]+)</a>(?:.*?<td[^>]*class=[\"\']jv-job-list-location[\"\'][^>]*>\s*([^<]+))?',
-        html, re.DOTALL | re.I
+        r'<td[^>]*class=[\"\'][^\"\']*jv-job-list-name[^\"\']*[\"\'][^>]*>\s*<a[^>]*href=[\"\'](/[^\"\']+/job/([^\"?#]+))[\"\'][^>]*>(.*?)</a>(?:.*?<td[^>]*class=[\"\'][^\"\']*jv-job-list-location[^\"\']*[\"\'][^>]*>(.*?)</td>)?',
+        html_text, re.DOTALL | re.I,
     )
-    for path, jid, title, loc in matches:
-        loc_str = re.sub(r"\s+", " ", (loc or "")).strip()
-        t_clean = title.strip()
-        extracted.append({
+    for path, jid, title_h, loc_h in matches:
+        if jid in seen_p:
+            continue
+        seen_p.add(jid)
+        t_clean = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", title_h))).strip()
+        if not t_clean:
+            continue
+        loc_str = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", loc_h or ""))).strip()
+        page_jobs.append({
             "job_id": f"jobvite_{slug}_{jid}",
             "platform": "jobvite",
             "company_name": company_name,
             "company_slug": slug,
             "title": t_clean,
             "location": loc_str,
-            "is_us": 1 if is_us_location(loc_str, extra_text=t_clean) else 0,
+            "is_us": 1 if _is_us_job(loc_str, extra_text=t_clean) else 0,
             "apply_url": f"https://jobs.jobvite.com{path}",
             "department": "",
             "office": "",
@@ -1670,22 +2342,228 @@ async def extract_jobvite(http: AsyncHTTPClient, slug: str, full_content: bool) 
             "content": "",
             "extracted_at": now_iso,
         })
+    pm = _JV_PAGE_RE.search(html.unescape(re.sub(r"<[^>]+>", " ", html_text)))
+    rng = (int(pm.group(1)), int(pm.group(2)), int(pm.group(3))) if pm else None
+    return page_jobs, rng
+
+
+async def extract_jobvite(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    slug_clean = (slug or "").strip().strip("/")
+    base_url = f"https://jobs.jobvite.com/{slug_clean}"
+    company_name = slug_clean.rsplit("/", 1)[-1].replace("-", " ").title()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    status, first_html, rh = await http.request_raw("GET", f"{base_url}/search?p=0", follow_redirects=False)
+    if status in (301, 302, 303, 307, 308):
+        loc = rh.get("location", "")
+        if "jobs.jobvite.com" not in loc:
+            return 404, []
+        status, first_html, _ = await http.request_raw("GET", urljoin(base_url, loc), follow_redirects=True)
+    if status != 200 or not first_html:
+        return status, []
+
+    jobs_map: Dict[str, Dict[str, Any]] = {}
+    seams: List[int] = []
+    p0_jobs, p0_rng = _jv_parse_page(first_html, slug_clean, company_name, now_iso)
+    for rec in p0_jobs:
+        jobs_map[rec["job_id"]] = rec
+    if p0_rng:
+        _, end, total = p0_rng
+        page = 1
+        while end < total and page < _JV_MAX_PAGES:
+            p_st, p_html = await http.get_text(f"{base_url}/search?p={page}", max_retries=1)
+            if p_st != 200 or not p_html:
+                break
+            pj, pr = _jv_parse_page(p_html, slug_clean, company_name, now_iso)
+            if not pj:
+                break
+            for rec in pj:
+                if rec["job_id"] in jobs_map:
+                    seams.append(page)
+                else:
+                    jobs_map[rec["job_id"]] = rec
+            if not pr or pr[1] <= end:
+                break
+            end = pr[1]
+            page += 1
+        # Seam retry for equal-title boundary duplicates without tie-breaker.
+        if len(jobs_map) < total and seams:
+            for rp in sorted({p for s in seams for p in (max(0, s - 1), s)}):
+                p_st, p_html = await http.get_text(f"{base_url}/search?p={rp}", max_retries=1)
+                if p_st == 200 and p_html:
+                    pj, _ = _jv_parse_page(p_html, slug_clean, company_name, now_iso)
+                    for rec in pj:
+                        jobs_map.setdefault(rec["job_id"], rec)
+    elif not jobs_map:
+        # Fallback: JSON-LD on listing page
+        for j in extract_jsonld_job_postings(first_html):
+            title = (j.get("title") or "").strip()
+            if not title:
+                continue
+            jloc = j.get("jobLocation")
+            locs = jloc if isinstance(jloc, list) else [jloc]
+            loc_parts = []
+            for lo in locs:
+                if isinstance(lo, dict) and isinstance(lo.get("address"), dict):
+                    a = lo["address"]
+                    s = ", ".join(str(a.get(k) or "").strip() for k in ("addressLocality", "addressRegion", "addressCountry") if a.get(k))
+                    if s:
+                        loc_parts.append(s)
+            loc = "; ".join(dict.fromkeys(loc_parts))
+            u = j.get("url") or ""
+            jid = u.rstrip("/").split("/")[-1] if u else str(hash(title))
+            date_p = j.get("datePosted") or ""
+            jobs_map[f"jobvite_{slug_clean}_{jid}"] = {
+                "job_id": f"jobvite_{slug_clean}_{jid}",
+                "platform": "jobvite",
+                "company_name": (j.get("hiringOrganization") or {}).get("name") or company_name if isinstance(j.get("hiringOrganization"), dict) else company_name,
+                "company_slug": slug_clean,
+                "title": title,
+                "location": loc,
+                "is_us": 1 if _is_us_job(loc, extra_text=title) else 0,
+                "apply_url": u if u.startswith("http") else f"https://jobs.jobvite.com{u}",
+                "department": j.get("industry") or "",
+                "office": "",
+                "employment_type": str(j.get("employmentType") or ""),
+                "posted_at": parse_to_iso(date_p),
+                "updated_at": "",
+                "raw_timestamp": str(date_p),
+                "content": clean_html(j.get("description", "")) if full_content else "",
+                "extracted_at": now_iso,
+            }
+
+    extracted = list(jobs_map.values())
+    if full_content and extracted:
+        sem = asyncio.Semaphore(6)
+
+        async def _jv_enrich(rec: Dict[str, Any]) -> None:
+            url_d = rec["apply_url"]
+            async with sem:
+                d_st, d_html, d_hdrs = await http.request_raw("GET", url_d, follow_redirects=False)
+                if d_st in (301, 302, 303, 307, 308):
+                    tgt = urljoin(url_d, d_hdrs.get("location", ""))
+                    if "jobs.jobvite.com" not in tgt:
+                        # Ask Jobvite directly (nl=1 skips redirect to employer's custom site).
+                        nl_url = f"{url_d}{'&' if '?' in url_d else '?'}nl=1"
+                        d_st, d_html, _ = await http.request_raw("GET", nl_url, follow_redirects=True)
+                    else:
+                        d_st, d_html, _ = await http.request_raw("GET", tgt, follow_redirects=True)
+            if d_st != 200 or not d_html:
+                return
+            for ld in extract_jsonld_job_postings(d_html):
+                if ld.get("description"):
+                    rec["content"] = clean_html(str(ld["description"]))[:25_000]
+                if ld.get("datePosted"):
+                    rec["posted_at"] = parse_to_iso(ld["datePosted"])
+                    rec["raw_timestamp"] = str(ld["datePosted"])
+                org = ld.get("hiringOrganization")
+                if isinstance(org, dict) and org.get("name"):
+                    rec["company_name"] = str(org["name"]).strip()
+                if ld.get("industry") and not rec["department"]:
+                    rec["department"] = str(ld["industry"]).strip()
+                if ld.get("employmentType"):
+                    ev = ld["employmentType"]
+                    rec["employment_type"] = str(ev[0] if isinstance(ev, list) and ev else ev)
+                jlt = ld.get("jobLocationType")
+                if (isinstance(jlt, str) and jlt.upper() in ("TELECOMMUTE", "REMOTE")) or (isinstance(jlt, list) and any(str(x).upper() in ("TELECOMMUTE", "REMOTE") for x in jlt)):
+                    rec["work_mode"] = "Remote"
+                    rec["office"] = "Remote"
+                jloc = ld.get("jobLocation")
+                cands = jloc if isinstance(jloc, list) else [jloc]
+                lp_list = []
+                for c in cands:
+                    if isinstance(c, dict) and isinstance(c.get("address"), dict):
+                        a = c["address"]
+                        parts = [str(a.get(k).get("name") if isinstance(a.get(k), dict) else a.get(k) or "").strip() for k in ("addressLocality", "addressRegion", "addressCountry")]
+                        s = ", ".join(p for p in parts if p)
+                        if s:
+                            lp_list.append(s)
+                if lp_list and (not rec["location"] or _JV_GENERIC_LOC_RE.match(rec["location"])):
+                    rec["location"] = "; ".join(dict.fromkeys(lp_list))
+                    rec["is_us"] = 1 if _is_us_job(rec["location"], extra_text=rec["title"]) else 0
+                bs = ld.get("baseSalary")
+                if isinstance(bs, dict) and isinstance(bs.get("value"), dict):
+                    v = bs["value"]
+                    pmin = v.get("minValue") or v.get("value")
+                    pmax = v.get("maxValue") or v.get("value")
+                    if pmin is not None or pmax is not None:
+                        rec["salary_min"] = pmin
+                        rec["salary_max"] = pmax
+                        rec["salary_currency"] = str(bs.get("currency") or "USD").upper()
+                        ut = str(v.get("unitText") or "").lower()
+                        for k_u, v_u in (("hour", "hour"), ("year", "year"), ("annual", "year"), ("month", "month"), ("week", "week"), ("day", "day")):
+                            if k_u in ut:
+                                rec["salary_period"] = v_u
+                                break
+                break
+
+        await asyncio.gather(*(_jv_enrich(r) for r in extracted[:50]), return_exceptions=True)
+
     return 200, extracted
 
 
+_JAZZ_ROW_RE = re.compile(r'<tr\s+id="row_job_[^"]+"[^>]*>(?P<body>.*?)</tr>', re.DOTALL | re.I)
+_JAZZ_TITLE_RE = re.compile(r'<a[^>]+class="[^"]*job_title_link[^"]*"[^>]+href="/apply/jobs/details/(?P<id>(?:[A-Za-z0-9_-]|%[a-f0-9]{2})+)/?(?:[?#][^"]*)?"[^>]*>(?P<title>.*?)</a>', re.DOTALL | re.I)
+_JAZZ_DEPT_RE = re.compile(r'<span[^>]*class="[^"]*resumator_department[^"]*"[^>]*>(?P<dept>.*?)</span>', re.DOTALL | re.I)
+
+
 async def extract_jazzhr(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://{slug}.applytojob.com/apply"
-    status, html = await http.get_text(url)
-    if status != 200 or not html:
-        return status, []
     company_name = slug.replace("-", " ").title()
-    extracted = []
+    extracted: List[Dict[str, Any]] = []
+    seen: set = set()
     now_iso = datetime.now(timezone.utc).isoformat()
+
+    # Primary: structured /apply/jobs table (includes department!).
+    status, body = await http.get_text(f"https://{slug}.applytojob.com/apply/jobs")
+    if status == 200 and body:
+        for rm in _JAZZ_ROW_RE.finditer(body):
+            rb = rm.group("body")
+            tm = _JAZZ_TITLE_RE.search(rb)
+            if not tm:
+                continue
+            jid = tm.group("id")
+            if jid in seen:
+                continue
+            seen.add(jid)
+            t_clean = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", tm.group("title")))).strip()
+            if not t_clean:
+                continue
+            dm = _JAZZ_DEPT_RE.search(rb)
+            dept = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", dm.group("dept")))).strip() if dm else ""
+            tds = re.findall(r"<td[^>]*>(.*?)</td>", rb, re.DOTALL | re.I)
+            loc_str = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", tds[-1]))).strip() if len(tds) >= 2 else ""
+            extracted.append({
+                "job_id": f"jazzhr_{slug}_{jid}",
+                "platform": "jazzhr",
+                "company_name": company_name,
+                "company_slug": slug,
+                "title": t_clean,
+                "location": loc_str,
+                "is_us": 1 if _is_us_job(loc_str, extra_text=t_clean) else 0,
+                "apply_url": f"https://{slug}.applytojob.com/apply/jobs/details/{jid}",
+                "department": dept,
+                "office": "",
+                "employment_type": "",
+                "posted_at": "",
+                "updated_at": "",
+                "raw_timestamp": "",
+                "content": "",
+                "extracted_at": now_iso,
+            })
+        if extracted:
+            return 200, extracted
+
+    # Fallback: legacy /apply page theme
+    st2, html_legacy = await http.get_text(f"https://{slug}.applytojob.com/apply")
+    if st2 != 200 or not html_legacy:
+        return (status or st2), []
     matches = re.findall(
         r'<a[^>]*href=[\"\'](https?://[^/]+/apply/([a-zA-Z0-9_-]+)/[^\"]+)[\"\'][^>]*>([^<]+)</a>(?:.*?<ul class=[\"\']list-inline[\"\']><li>(?:<i[^>]*></i>\s*)?([^<]+))?',
-        html, re.DOTALL | re.I
+        html_legacy, re.DOTALL | re.I,
     )
     for a_url, jid, title, loc in matches:
+        if jid in seen:
+            continue
+        seen.add(jid)
         loc_str = re.sub(r"\s+", " ", (loc or "")).strip()
         t_clean = title.strip()
         extracted.append({
@@ -1695,7 +2573,7 @@ async def extract_jazzhr(http: AsyncHTTPClient, slug: str, full_content: bool) -
             "company_slug": slug,
             "title": t_clean,
             "location": loc_str,
-            "is_us": 1 if is_us_location(loc_str, extra_text=t_clean) else 0,
+            "is_us": 1 if _is_us_job(loc_str, extra_text=t_clean) else 0,
             "apply_url": a_url,
             "department": "",
             "office": "",
@@ -1709,81 +2587,126 @@ async def extract_jazzhr(http: AsyncHTTPClient, slug: str, full_content: bool) -
     return 200, extracted
 
 
+async def _trakstar_account_closed(http: AsyncHTTPClient, jobs: List[Dict[str, Any]]) -> bool:
+    """Trakstar feed keeps listing openings after an account closes; probe 1 hire.trakstar.com job page."""
+    probe_url = next(
+        (j["apply_url"] for j in jobs if re.match(r"https?://[a-z0-9-]+\.hire\.trakstar\.com/", j.get("apply_url", ""), re.I)),
+        "",
+    )
+    if not probe_url:
+        return False
+    st, body, _ = await http.request_raw("GET", probe_url, headers={"Accept": "text/html"}, follow_redirects=False)
+    return st == 404 and "no longer using Trakstar Hire" in (body or "")
+
+
 async def extract_trakstar(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
     company_name = slug.replace("-", " ").title()
     now_iso = datetime.now(timezone.utc).isoformat()
-    extracted = []
+    extracted: List[Dict[str, Any]] = []
+    seen_ids: set = set()
 
-    # 1. Native RSS Feed (100% full board coverage with location & description)
+    # 1. Native RSS Feed parsed safely with ElementTree (handles CDATA & multiline tags)
     url_feed = f"https://{slug}.hire.trakstar.com/jobfeeds/{slug}"
     st, xml_text = await http.get_text(url_feed)
-    if st == 200 and xml_text and "<item>" in xml_text:
-        items = re.findall(r'<item>(.*?)</item>', xml_text, re.DOTALL)
-        for it in items:
-            t_m = re.search(r'<title>(.*?)</title>', it)
-            l_m = re.search(r'<link>(.*?)</link>', it)
-            d_m = re.search(r'<pubDate>(.*?)</pubDate>', it)
-            desc_m = re.search(r'<description>(.*?)</description>', it, re.DOTALL)
-            c_m = re.search(r'<[^>]*locationCity>(.*?)</[^>]*locationCity>', it)
-            s_m = re.search(r'<[^>]*locationState>(.*?)</[^>]*locationState>', it)
-            co_m = re.search(r'<[^>]*locationCountry>(.*?)</[^>]*locationCountry>', it)
+    if st == 200 and xml_text and "<item" in xml_text:
+        try:
+            root = ET.fromstring(xml_text)
+            for it in root.iter("item"):
+                title = (it.findtext("title") or "").strip()
+                link = (it.findtext("link") or "").strip()
+                pub_d = (it.findtext("pubDate") or "").strip()
+                desc = (it.findtext("description") or "").strip()
+                city = state = country = ""
+                for child in it:
+                    tag_l = child.tag.split("}")[-1].lower()
+                    val = (child.text or "").strip()
+                    if tag_l == "locationcity":
+                        city = val
+                    elif tag_l == "locationstate":
+                        state = val
+                    elif tag_l == "locationcountry":
+                        country = val
+                loc = ", ".join(p for p in (city, state, country) if p)
+                jid = link.rstrip("/").split("/")[-1] if link else str(hash(title))
+                if not title or jid in seen_ids:
+                    continue
+                seen_ids.add(jid)
+                is_rem = "remote" in city.lower() or "remote" in title.lower()
+                extracted.append({
+                    "job_id": f"trakstar_{slug}_{jid}",
+                    "platform": "trakstar",
+                    "company_name": company_name,
+                    "company_slug": slug,
+                    "title": title,
+                    "location": loc,
+                    "is_us": 1 if _is_us_job(loc, extra_text=title, country_code=country) else 0,
+                    "apply_url": link or f"https://{slug}.hire.trakstar.com/jobs/{jid}/",
+                    "department": "",
+                    "office": "Remote" if is_rem else "",
+                    "employment_type": "",
+                    "posted_at": parse_to_iso(pub_d),
+                    "updated_at": "",
+                    "raw_timestamp": pub_d,
+                    "content": clean_html(desc) if full_content else "",
+                    "extracted_at": now_iso,
+                })
+        except ET.ParseError:
+            pass
+        if extracted:
+            if await _trakstar_account_closed(http, extracted):
+                return 404, []
+            return 200, extracted
 
-            title = t_m.group(1).strip() if t_m else ""
-            link = l_m.group(1).strip() if l_m else ""
-            pub_d = d_m.group(1).strip() if d_m else ""
-            desc = desc_m.group(1).strip() if desc_m else ""
-            city = c_m.group(1).strip() if c_m else ""
-            state = s_m.group(1).strip() if s_m else ""
-            country = co_m.group(1).strip() if co_m else ""
-
-            loc = f"{city}, {state}".strip(", ")
-            if not loc:
-                loc = country
-            jid = link.rstrip("/").split("/")[-1] if link else str(hash(title))
-            is_rem = "remote" in city.lower() or "remote" in title.lower() or is_us_location(loc, extra_text=title)
+    # 2. Paginated Recruiterbox jsapi (trusts meta.total because non-final pages can return 99)
+    offset = 0
+    page_limit = 100
+    first_status = 0
+    for _ in range(20):
+        api_url = f"https://jsapi.recruiterbox.com/v1/openings?client_name={quote(slug, safe='')}&offset={offset}&limit={page_limit}"
+        p_st, body, _ = await http.request_raw("GET", api_url, headers={"Accept": "application/json"})
+        if offset == 0:
+            first_status = p_st
+        if p_st == 400 and "Invalid client name" in (body or ""):
+            return 404, []
+        if p_st != 200 or not body:
+            break
+        try:
+            data = json.loads(body)
+        except ValueError:
+            break
+        if not isinstance(data, dict):
+            break
+        openings = data.get("objects") or []
+        if not openings:
+            break
+        for o in openings:
+            if not isinstance(o, dict):
+                continue
+            raw_id = o.get("id")
+            jid = str(raw_id).strip() if raw_id is not None else ""
+            if not jid or jid in seen_ids:
+                continue
+            seen_ids.add(jid)
+            title = (o.get("title") or "").strip()
+            loc_obj = o.get("location") or {}
+            if isinstance(loc_obj, dict):
+                loc = ", ".join(str(loc_obj.get(k) or "").strip() for k in ("city", "state", "country") if loc_obj.get(k))
+                cc = str(loc_obj.get("country") or "").strip()
+            else:
+                loc, cc = str(loc_obj), ""
+            remote = o.get("allows_remote") is True
+            created = o.get("created_on") or o.get("updated_on") or ""
+            canon_co = str(o.get("client_name") or "").strip() or company_name
             extracted.append({
                 "job_id": f"trakstar_{slug}_{jid}",
                 "platform": "trakstar",
-                "company_name": company_name,
+                "company_name": canon_co,
                 "company_slug": slug,
                 "title": title,
                 "location": loc,
-                "is_us": 1 if is_rem else 0,
-                "apply_url": link or f"https://{slug}.hire.trakstar.com/jobs/{jid}/",
-                "department": "",
-                "office": "Remote" if "remote" in city.lower() else "",
-                "employment_type": "",
-                "posted_at": parse_to_iso(pub_d),
-                "updated_at": "",
-                "raw_timestamp": pub_d,
-                "content": clean_html(desc) if full_content else "",
-                "extracted_at": now_iso,
-            })
-        if extracted:
-            return 200, extracted
-
-    # 2. Recruiterbox API fallback
-    url_api = f"https://js.recruiterbox.com/v1/openings?client_name={slug}"
-    status, data = await http.get_json(url_api)
-    if status == 200 and isinstance(data, dict):
-        openings = data.get("objects") or []
-        for o in openings:
-            jid = str(o.get("id") or "")
-            title = (o.get("title") or "").strip()
-            loc_obj = o.get("location") or {}
-            loc = loc_obj.get("city", "") if isinstance(loc_obj, dict) else str(loc_obj)
-            remote = o.get("allows_remote")
-            created = o.get("created_on") or ""
-            extracted.append({
-                "job_id": f"trakstar_{slug}_{jid}",
-                "platform": "trakstar",
-                "company_name": company_name,
-                "company_slug": slug,
-                "title": title,
-                "location": loc.strip(),
-                "is_us": 1 if (remote or is_us_location(loc, extra_text=title)) else 0,
+                "is_us": 1 if _is_us_job(loc, extra_text=title, country_code=cc) else 0,
                 "apply_url": o.get("hosted_url") or f"https://{slug}.hire.trakstar.com/jobs/fk0{jid}/",
-                "department": (o.get("team") or {}).get("name", "") if isinstance(o.get("team"), dict) else "",
+                "department": (o.get("team") or {}).get("name", "") if isinstance(o.get("team"), dict) else str(o.get("team") or ""),
                 "office": "Remote" if remote else "",
                 "employment_type": o.get("position_type") or "",
                 "posted_at": parse_to_iso(created),
@@ -1792,16 +2715,27 @@ async def extract_trakstar(http: AsyncHTTPClient, slug: str, full_content: bool)
                 "content": clean_html(o.get("description", "")) if full_content else "",
                 "extracted_at": now_iso,
             })
-        if extracted:
-            return 200, extracted
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        total = meta.get("total")
+        offset += len(openings)
+        if isinstance(total, int):
+            if offset >= total:
+                break
+        elif len(openings) < page_limit:
+            break
+
+    if extracted:
+        if await _trakstar_account_closed(http, extracted):
+            return 404, []
+        return 200, extracted
 
     # 3. HTML parsing fallback
     url_html = f"https://{slug}.hire.trakstar.com"
-    st, html = await http.get_text(url_html)
-    if st == 200 and html:
+    st_h, html_t = await http.get_text(url_html)
+    if st_h == 200 and html_t:
         matches = re.findall(
             r'<a[^>]*href=[\"\'](/jobs/fk0([a-zA-Z0-9]+)/?)[\"\'][^>]*>([^<]+)</a>(?:.*?<span[^>]*class=[\"\']meta-item[^\"\']*location[^\"]*[\"\'][^>]*>([^<]+))?',
-            html, re.DOTALL | re.I
+            html_t, re.DOTALL | re.I,
         )
         for path, jid, title, loc in matches:
             loc_str = (loc or "").strip()
@@ -1813,7 +2747,7 @@ async def extract_trakstar(http: AsyncHTTPClient, slug: str, full_content: bool)
                 "company_slug": slug,
                 "title": t_clean,
                 "location": loc_str,
-                "is_us": 1 if is_us_location(loc_str, extra_text=t_clean) else 0,
+                "is_us": 1 if _is_us_job(loc_str, extra_text=t_clean) else 0,
                 "apply_url": f"https://{slug}.hire.trakstar.com{path}",
                 "department": "",
                 "office": "",
@@ -1824,8 +2758,9 @@ async def extract_trakstar(http: AsyncHTTPClient, slug: str, full_content: bool)
                 "content": "",
                 "extracted_at": now_iso,
             })
-        return 200, extracted
-    return status if status else st, []
+        if extracted:
+            return 200, extracted
+    return (first_status or st or st_h), []
 
 
 async def extract_fountain(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
@@ -1865,7 +2800,7 @@ async def extract_fountain(http: AsyncHTTPClient, slug: str, full_content: bool)
 
 
 _ICIMS_PASSWORD_FIELD = 'name="loginToAccessPortalPassword"'
-_ICIMS_MAX_PAGES = 15
+_ICIMS_MAX_PAGES = 40
 _ICIMS_JOB_CARD_RE = re.compile(
     r'<li[^>]+class="[^"]*iCIMS_JobCardItem[^"]*"[^>]*>(?P<body>.*?)</li>',
     re.DOTALL | re.IGNORECASE,
@@ -2102,7 +3037,7 @@ async def extract_icims(http: AsyncHTTPClient, slug: str, full_content: bool) ->
 # ---------------------------------------------------------------------------
 # Taleo Enterprise + Taleo Business Edition (TBE)
 # ---------------------------------------------------------------------------
-_TBE_MAX_PAGES = 25
+_TBE_MAX_PAGES = 50
 _TBE_ROW_PARAM_RE = re.compile(r"([?&])rowFrom=[^&#]*&?")
 _TBE_NEXT_ROW_RE = re.compile(
     r'<a[^>]+href="[^"]*searchResults\?next\b[^"]*?\browFrom=(\d+)',
@@ -2114,7 +3049,7 @@ _TBE_JOB_LINK_RE = re.compile(
     r'(?P<title>.*?)</a>',
     re.DOTALL | re.IGNORECASE,
 )
-_TE_MAX_PAGES = 20
+_TE_MAX_PAGES = 50
 _TE_LEGACY_MAX_PAGES = 10
 _TE_LEGACY_PAGE_SIZE = 100
 _TE_HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.taleo\.net$")
@@ -2575,96 +3510,259 @@ async def extract_taleo(http: AsyncHTTPClient, slug: str, full_content: bool) ->
     return 200, extracted
 
 
-async def extract_paycom(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    company_name = slug[:8].title()
-    now_iso = datetime.now(timezone.utc).isoformat()
-    extracted = []
+_PAYCOM_CONFIG_RE = re.compile(r"var\s+configsFromHost\s*=\s*(\{.*?\});\s*var\s+Mountable", re.S)
 
-    # 1. SSR Portal shell embedding session JWT & regional Mantle host
-    url_portal = f"https://www.paycomonline.net/v4/ats/web.php/portal/{slug}/jobs/1"
-    st, html = await http.get_text(url_portal)
-    if st == 200 and html and "Job board does not exist" not in html:
-        jwt_m = re.search(r'"sessionJWT":"([^"]+)"', html)
-        host_m = re.search(r'portal-applicant-tracking\.[a-z0-9-]+\.paycomonline\.net', html)
-        if jwt_m and host_m:
-            jwt = jwt_m.group(1)
-            host = "https://" + host_m.group(0)
-            search_url = f"{host}/api/ats/job-posting-previews/search"
-            auth_hdrs = {"Authorization": jwt, "Locale": "en-US", "Content-Type": "application/json"}
-            search_body = {
-                "skip": 0,
-                "take": 50,
-                "filtersForQuery": {
-                    "distanceFrom": 0,
-                    "workEnvironments": [],
-                    "positionTypes": [],
-                    "educationLevels": [],
-                    "categories": [],
-                    "travelTypes": [],
-                    "shiftTypes": [],
-                    "otherFilters": [],
-                    "keywordSearchText": "",
-                    "location": "",
-                    "sortOption": ""
+
+def _paycom_decode_jwt(token: str) -> Dict[str, Any]:
+    parts = token.split(".")
+    if len(parts) != 3:
+        return {}
+    try:
+        import base64
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        obj = json.loads(base64.urlsafe_b64decode(padded))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _paycom_extract_session(portal_html: str, portal_url: str) -> Optional[Tuple[str, Dict[str, str], str]]:
+    """Extracts (service_url, headers, client_code) from Paycom career-page HTML."""
+    m = _PAYCOM_CONFIG_RE.search(portal_html or "")
+    if m:
+        try:
+            cfg = json.loads(m.group(1))
+            jwt = str(cfg.get("sessionJWT") or "")
+            lib_raw = cfg.get("libConfig")
+            lib_cfg = json.loads(lib_raw) if isinstance(lib_raw, str) else (lib_raw if isinstance(lib_raw, dict) else {})
+            svc = str(lib_cfg.get("atsPortalMantleServiceUrl") or "").rstrip("/")
+            if jwt and svc.startswith("https://") and "paycomonline.net" in (urlparse(svc).hostname or "").lower():
+                claims = _paycom_decode_jwt(jwt)
+                client_code = str(claims.get("clientcode") or "").strip()
+                locale = str(lib_cfg.get("locale") or "en-US")
+                highlights = str(bool(lib_cfg.get("translationHighlights"))).lower()
+                hdrs = {
+                    "Authorization": jwt,
+                    "Locale": locale,
+                    "Translation-Highlights": highlights,
+                    "Portal-Host-Referrer": portal_url,
+                    "Content-Type": "application/json",
                 }
-            }
-            p_st, p_data = await http.post_json(search_url, search_body, headers=auth_hdrs)
-            if p_st == 200 and isinstance(p_data, dict):
+                return svc, hdrs, client_code
+        except Exception:
+            pass
+    # Fallback regex when configsFromHost wrapper varies
+    jwt_m = re.search(r'"sessionJWT"\s*:\s*"([^"]+)"', portal_html or "")
+    host_m = re.search(r'portal-applicant-tracking\.[a-z0-9-]+\.paycomonline\.net', portal_html or "")
+    if jwt_m and host_m:
+        jwt = jwt_m.group(1)
+        claims = _paycom_decode_jwt(jwt)
+        hdrs = {"Authorization": jwt, "Locale": "en-US", "Portal-Host-Referrer": portal_url, "Content-Type": "application/json"}
+        return "https://" + host_m.group(0), hdrs, str(claims.get("clientcode") or "")
+    return None
+
+
+def _paycom_apply_detail(rec: Dict[str, Any], payload: Any) -> None:
+    if not isinstance(payload, dict) or not isinstance(payload.get("jobPosting"), dict):
+        return
+    d = payload["jobPosting"]
+    parts = []
+    for bk, tk in (("description", "descriptionTitle"), ("qualifications", "qualificationsTitle")):
+        b = str(d.get(bk) or "").strip()
+        if b:
+            t = str(d.get(tk) or "").strip()
+            parts.append(f"<h2>{html.escape(t)}</h2>{b}" if t else b)
+    if parts:
+        rec["content"] = clean_html("\n".join(parts))[:25_000]
+    locs: List[str] = []
+    if d.get("location"):
+        locs.append(str(d["location"]).strip())
+    for sl in (d.get("secondaryLocations") or []):
+        v = sl if isinstance(sl, str) else (sl.get("location") if isinstance(sl, dict) else "")
+        if v and str(v).strip():
+            locs.append(str(v).strip())
+    if locs:
+        rec["location"] = "; ".join(dict.fromkeys(locs))
+    if d.get("salaryRange"):
+        rec["salary"] = str(d["salaryRange"]).strip()
+    if d.get("jobCategory"):
+        rec["department"] = str(d["jobCategory"]).strip()
+    if d.get("positionType"):
+        rec["employment_type"] = str(d["positionType"]).strip()
+    rt = str(d.get("remoteType") or "").strip()
+    if rt:
+        rec["work_mode"] = rt
+        if "remote" in rt.lower():
+            rec["office"] = "Remote"
+    gj_raw = d.get("googleJobJson")
+    if isinstance(gj_raw, str) and gj_raw.strip():
+        try:
+            gj = json.loads(gj_raw)
+        except ValueError:
+            gj = {}
+        if isinstance(gj, dict):
+            org = gj.get("hiringOrganization")
+            if isinstance(org, dict) and org.get("name") and not _is_garbage_company_name(str(org["name"])):
+                rec["company_name"] = str(org["name"]).strip()
+            if gj.get("datePosted"):
+                rec["posted_at"] = parse_to_iso(gj["datePosted"])
+                rec["raw_timestamp"] = str(gj["datePosted"])
+            if not rec.get("employment_type") and gj.get("employmentType"):
+                ev = gj["employmentType"]
+                rec["employment_type"] = str(ev[0] if isinstance(ev, list) and ev else ev)
+            bs = gj.get("baseSalary")
+            if isinstance(bs, dict) and isinstance(bs.get("value"), dict):
+                v = bs["value"]
+                pmin = v.get("minValue") or v.get("value")
+                pmax = v.get("maxValue") or v.get("value")
+                if pmin is not None or pmax is not None:
+                    rec["salary_min"] = pmin
+                    rec["salary_max"] = pmax
+                    rec["salary_currency"] = str(bs.get("currency") or "USD").upper()
+                    ut = str(v.get("unitText") or "").lower()
+                    for ku, vu in (("hour", "hour"), ("year", "year"), ("annual", "year"), ("month", "month"), ("week", "week"), ("day", "day")):
+                        if ku in ut:
+                            rec["salary_period"] = vu
+                            break
+            jloc = gj.get("jobLocation")
+            cc = ""
+            for jl in (jloc if isinstance(jloc, list) else [jloc]):
+                addr = jl.get("address") if isinstance(jl, dict) and isinstance(jl.get("address"), dict) else {}
+                raw_cc = str(addr.get("addressCountry") or "").strip().upper()
+                if raw_cc:
+                    cc = "US" if raw_cc in ("US", "USA", "UNITED STATES", "UNITED STATES OF AMERICA") else raw_cc
+                    break
+            if rec.get("location"):
+                rec["is_us"] = 1 if _is_us_job(rec["location"], extra_text=rec.get("title", ""), country_code=cc) else 0
+
+
+async def extract_paycom(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    token = (slug or "").strip().lower()
+    if "portal/" in token:
+        m_tk = re.search(r"/portal/([0-9a-f]{32})", token, re.I)
+        if m_tk:
+            token = m_tk.group(1).lower()
+    company_name = token[:8].title()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    extracted: List[Dict[str, Any]] = []
+
+    # 1. Career-page shell embedding configsFromHost + sessionJWT & regional Mantle host
+    portal_url = f"https://www.paycomonline.net/v4/ats/web.php/portal/{token}/career-page"
+    st, html_p = await http.get_text(portal_url)
+    if st != 200 or not html_p:
+        portal_url = f"https://www.paycomonline.net/v4/ats/web.php/portal/{token}/jobs/1"
+        st, html_p = await http.get_text(portal_url)
+    if st == 200 and html_p and "Job board does not exist" in html_p:
+        return 404, []
+    if st == 200 and html_p:
+        sess = _paycom_extract_session(html_p, portal_url)
+        if sess:
+            svc_url, auth_hdrs, client_code = sess
+            if client_code and not _is_garbage_company_name(client_code):
+                company_name = client_code
+            search_url = f"{svc_url}/api/ats/job-posting-previews/search"
+            page_size = 100
+            unique_previews: Dict[str, Dict[str, Any]] = {}
+            skip = 0
+            expected_total: Optional[int] = None
+            for _ in range(20):  # up to 2,000 postings
+                search_body = {
+                    "skip": skip,
+                    "take": page_size,
+                    "filtersForQuery": {
+                        "distanceFrom": 0, "workEnvironments": [], "positionTypes": [],
+                        "educationLevels": [], "categories": [], "travelTypes": [],
+                        "shiftTypes": [], "otherFilters": [], "keywordSearchText": "",
+                        "location": "", "sortOption": "",
+                    },
+                }
+                p_st, p_data = await http.post_json(search_url, search_body, headers=auth_hdrs)
+                if p_st != 200 or not isinstance(p_data, dict):
+                    break
                 previews = p_data.get("jobPostingPreviews") or []
+                raw_total = p_data.get("jobPostingPreviewsCount")
+                if expected_total is None and isinstance(raw_total, int) and raw_total >= 0:
+                    expected_total = raw_total
+                if not previews:
+                    break
+                known = len(unique_previews)
                 for p in previews:
+                    if not isinstance(p, dict):
+                        continue
                     jid = str(p.get("jobId") or "")
-                    title = (p.get("jobTitle") or "").strip()
-                    loc = (p.get("location") or "").strip()
-                    rem_type = (p.get("remoteType") or "").strip()
-                    is_rem = rem_type.lower() == "remote" or is_us_location(loc, extra_text=title)
-                    created = p.get("startDate") or ""
-                    extracted.append({
-                        "job_id": f"paycom_{slug}_{jid}",
-                        "platform": "paycom",
-                        "company_name": company_name,
-                        "company_slug": slug,
-                        "title": title,
-                        "location": loc,
-                        "is_us": 1 if is_rem else 0,
-                        "apply_url": f"https://www.paycomonline.net/v4/ats/web.php/portal/{slug}/jobs/{jid}",
-                        "department": p.get("department") or "",
-                        "office": "Remote" if rem_type.lower() == "remote" else "",
-                        "employment_type": p.get("positionType") or "",
-                        "posted_at": parse_to_iso(created),
-                        "updated_at": "",
-                        "raw_timestamp": str(created),
-                        "content": clean_html(p.get("description", "")) if full_content else "",
-                        "extracted_at": now_iso,
-                    })
-                if extracted:
-                    if _is_garbage_company_name(company_name):
-                        resolved_name = await _resolve_paycom_company_name(http, extracted[0].get("apply_url", ""), "")
-                        if resolved_name:
-                            for rec in extracted:
-                                rec["company_name"] = resolved_name
-                    return 200, extracted
+                    if jid:
+                        unique_previews.setdefault(jid, p)
+                skip += len(previews)
+                if expected_total is not None and skip >= expected_total and (len(previews) < page_size or len(unique_previews) == known):
+                    break
+                if expected_total is None and len(previews) < page_size:
+                    break
+
+            for jid, p in unique_previews.items():
+                title = (p.get("jobTitle") or "").strip()
+                # Paycom preview uses "locations" (plural) and "postedOn"
+                loc = str(p.get("locations") or p.get("location") or "").strip()
+                rem_type = str(p.get("remoteType") or "").strip()
+                created = p.get("postedOn") or p.get("startDate") or ""
+                extracted.append({
+                    "job_id": f"paycom_{token}_{jid}",
+                    "platform": "paycom",
+                    "company_name": company_name,
+                    "company_slug": token,
+                    "title": title,
+                    "location": loc,
+                    "is_us": 1 if _is_us_job(loc, extra_text=title) else 0,
+                    "apply_url": f"https://www.paycomonline.net/v4/ats/web.php/portal/{token}/jobs/{jid}",
+                    "department": p.get("department") or p.get("jobCategory") or "",
+                    "office": "Remote" if "remote" in rem_type.lower() else "",
+                    "work_mode": rem_type,
+                    "employment_type": p.get("positionType") or "",
+                    "posted_at": parse_to_iso(created),
+                    "updated_at": "",
+                    "raw_timestamp": str(created),
+                    "content": clean_html(p.get("description", "")) if full_content else "",
+                    "extracted_at": now_iso,
+                })
+            if extracted:
+                if full_content:
+                    sem = asyncio.Semaphore(6)
+
+                    async def _pc_detail(rec: Dict[str, Any]) -> None:
+                        jid = rec["job_id"].rsplit("_", 1)[-1]
+                        async with sem:
+                            d_st, d_data = await http.get_json(f"{svc_url}/api/ats/job-postings/{jid}", headers=auth_hdrs, max_retries=1)
+                        if d_st == 200 and isinstance(d_data, dict):
+                            _paycom_apply_detail(rec, d_data)
+
+                    await asyncio.gather(*(_pc_detail(r) for r in extracted[:50]), return_exceptions=True)
+                if _is_garbage_company_name(extracted[0].get("company_name", "")):
+                    resolved_name = await _resolve_paycom_company_name(http, extracted[0].get("apply_url", ""), "")
+                    if resolved_name:
+                        for rec in extracted:
+                            rec["company_name"] = resolved_name
+                return 200, extracted
 
     # 2. Legacy / fallback URL
-    url_leg = f"https://www.paycomonline.net/v4/ats/web.php/jobs?clientkey={slug}"
+    url_leg = f"https://www.paycomonline.net/v4/ats/web.php/jobs?clientkey={token}"
     status, html_leg = await http.get_text(url_leg)
     if status == 200 and html_leg:
         ld_jobs = extract_jsonld_job_postings(html_leg)
         if ld_jobs:
             for j in ld_jobs:
-                title = j.get("title", "").strip()
+                title = (j.get("title") or "").strip()
                 loc_obj = j.get("jobLocation", {}).get("address", {}) if isinstance(j.get("jobLocation"), dict) else {}
                 loc = f"{loc_obj.get('addressLocality', '')}, {loc_obj.get('addressRegion', '')}".strip(", ")
                 u = j.get("url") or ""
                 jid = u.split("jobs/")[1].split("?")[0] if "jobs/" in u else str(hash(title))
                 date_p = j.get("datePosted") or ""
                 extracted.append({
-                    "job_id": f"paycom_{slug}_{jid}",
+                    "job_id": f"paycom_{token}_{jid}",
                     "platform": "paycom",
                     "company_name": company_name,
-                    "company_slug": slug,
+                    "company_slug": token,
                     "title": title,
                     "location": loc,
-                    "is_us": 1 if is_us_location(loc, extra_text=title) else 0,
+                    "is_us": 1 if _is_us_job(loc, extra_text=title) else 0,
                     "apply_url": u if u.startswith("http") else f"https://www.paycomonline.net{u}",
                     "department": "",
                     "office": "",
@@ -2679,7 +3777,7 @@ async def extract_paycom(http: AsyncHTTPClient, slug: str, full_content: bool) -
                 return 200, extracted
         matches = re.findall(
             r'<a[^>]*href=[\"\']([^\"\']*jobs/(\d+)[^\"\']*)[\"\'][^>]*>.*?<span[^>]*class=[\"\'][^\"\']*title[^\"]*[\"\']>([^<]+)</span>(?:.*?<span[^>]*class=[\"\'][^\"\']*location[^\"]*[\"\']>([^<]+))?',
-            html_leg, re.DOTALL | re.I
+            html_leg, re.DOTALL | re.I,
         )
         seen = set()
         for path, jid, title, loc in matches:
@@ -2690,13 +3788,13 @@ async def extract_paycom(http: AsyncHTTPClient, slug: str, full_content: bool) -
             t_clean = title.strip()
             apply_u = path if path.startswith("http") else f"https://www.paycomonline.net{path}"
             extracted.append({
-                "job_id": f"paycom_{slug}_{jid}",
+                "job_id": f"paycom_{token}_{jid}",
                 "platform": "paycom",
                 "company_name": company_name,
-                "company_slug": slug,
+                "company_slug": token,
                 "title": t_clean,
                 "location": loc_str,
-                "is_us": 1 if is_us_location(loc_str, extra_text=t_clean) else 0,
+                "is_us": 1 if _is_us_job(loc_str, extra_text=t_clean) else 0,
                 "apply_url": apply_u,
                 "department": "",
                 "office": "",
@@ -2712,62 +3810,87 @@ async def extract_paycom(http: AsyncHTTPClient, slug: str, full_content: bool) -
     return 200 if extracted else (st or status), extracted
 
 
+_PAYLOCITY_PAGE_DATA_RE = re.compile(r"\bwindow\.pageData\s*=\s*")
+
+
 async def extract_paylocity(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
     company_name = slug[:8].title()
     now_iso = datetime.now(timezone.utc).isoformat()
     extracted = []
 
-    # 1. Native All page embedding window.pageData Jobs array
+    # 1. Native All page embedding window.pageData (detect retired /jobnotfound redirect).
     url_html = f"https://recruiting.paylocity.com/recruiting/jobs/All/{slug}"
-    st, html = await http.get_text(url_html)
-    if st == 200 and html:
-        company_name = _paylocity_company_name(html, company_name)
-        # Check window.pageData Jobs array
-        m = re.search(r'"Jobs":\s*(\[.*?\])\s*,\s*"', html, re.DOTALL)
-        if not m:
-            m = re.search(r'window\.pageData\s*=\s*(\{.*?\});', html, re.DOTALL)
-        if m:
+    st, html_p, rh = await http.request_raw("GET", url_html, follow_redirects=False)
+    if st in (301, 302, 303, 307, 308):
+        loc_r = rh.get("location", "")
+        if "jobnotfound" in loc_r.lower():
+            return 404, []
+        st, html_p, _ = await http.request_raw("GET", urljoin(url_html, loc_r), follow_redirects=True)
+    if st == 200 and html_p:
+        company_name = _paylocity_company_name(html_p, company_name)
+        blob = None
+        m_pd = _PAYLOCITY_PAGE_DATA_RE.search(html_p)
+        if m_pd:
             try:
-                blob = json.loads(m.group(1))
-                raw_jobs = blob if isinstance(blob, list) else (blob.get("Jobs") or [])
-                for j in raw_jobs:
-                    jid = str(j.get("JobId") or j.get("id") or "")
-                    title = (j.get("JobTitle") or j.get("title") or "").strip()
-                    loc_obj = j.get("JobLocation") or {} if isinstance(j.get("JobLocation"), dict) else {}
-                    city = loc_obj.get("City") or ""
-                    state = loc_obj.get("State") or ""
-                    country = loc_obj.get("Country") or ""
-                    loc_name = (j.get("LocationName") or "").strip()
-                    loc = f"{city}, {state}".strip(", ") or loc_name or country
-                    is_rem = bool(j.get("IsRemote")) or (j.get("IndeedRemoteType") in (1, 2)) or "remote" in loc_name.lower() or "remote" in title.lower()
-                    pub_d = j.get("PublishedDate") or j.get("postedDate") or ""
-                    extracted.append({
-                        "job_id": f"paylocity_{slug}_{jid}",
-                        "platform": "paylocity",
-                        "company_name": company_name,
-                        "company_slug": slug,
-                        "title": title,
-                        "location": loc,
-                        "is_us": 1 if (is_rem or country in ("USA", "US", "United States") or is_us_location(loc, extra_text=title)) else 0,
-                        "apply_url": f"https://recruiting.paylocity.com/recruiting/jobs/Details/{jid}/{slug}",
-                        "department": j.get("Department") or j.get("department") or "",
-                        "office": "Remote" if is_rem else "",
-                        "employment_type": j.get("EmploymentType") or j.get("employmentType") or "",
-                        "posted_at": parse_to_iso(pub_d),
-                        "updated_at": "",
-                        "raw_timestamp": str(pub_d),
-                        "content": clean_html(j.get("Description", "")) if full_content else "",
-                        "extracted_at": now_iso,
-                    })
-                if extracted:
-                    return 200, extracted
-            except Exception:
-                pass
+                blob, _ = json.JSONDecoder().raw_decode(html_p[m_pd.end():])
+            except ValueError:
+                blob = None
+        if not isinstance(blob, dict):
+            m_j = re.search(r'"Jobs":\s*(\[.*?\])\s*,\s*"', html_p, re.DOTALL)
+            if m_j:
+                try:
+                    blob = {"Jobs": json.loads(m_j.group(1))}
+                except ValueError:
+                    blob = None
+        if isinstance(blob, dict):
+            raw_jobs = blob.get("Jobs") or []
+            seen_ids: set = set()
+            for j in raw_jobs:
+                if not isinstance(j, dict):
+                    continue
+                # Skip internal-only postings
+                if j.get("IsInternal") is True:
+                    continue
+                jid = str(j.get("JobId") or j.get("id") or "")
+                if not jid or jid in seen_ids:
+                    continue
+                seen_ids.add(jid)
+                title = (j.get("JobTitle") or j.get("title") or "").strip()
+                loc_obj = j.get("JobLocation") if isinstance(j.get("JobLocation"), dict) else {}
+                city = str(loc_obj.get("City") or loc_obj.get("Metro") or "").strip()
+                state = str(loc_obj.get("State") or "").strip()
+                country = str(loc_obj.get("Country") or "").strip()
+                loc_name = str(j.get("LocationName") or "").strip()
+                loc = ", ".join(dict.fromkeys(p for p in (city, state, country) if p)) or loc_name
+                is_rem = bool(j.get("IsRemote")) or (j.get("IndeedRemoteType") in (1, 2)) or "remote" in loc_name.lower() or "remote" in title.lower()
+                pub_d = j.get("PublishedDate") or j.get("postedDate") or ""
+                dept = str(j.get("HiringDepartment") or j.get("Department") or j.get("department") or "").strip()
+                extracted.append({
+                    "job_id": f"paylocity_{slug}_{jid}",
+                    "platform": "paylocity",
+                    "company_name": company_name,
+                    "company_slug": slug,
+                    "title": title,
+                    "location": loc,
+                    "is_us": 1 if _is_us_job(loc, extra_text=title, country_code=country) else 0,
+                    "apply_url": f"https://recruiting.paylocity.com/recruiting/jobs/Details/{jid}/{slug}",
+                    "department": dept,
+                    "office": "Remote" if is_rem else "",
+                    "work_mode": "Remote" if j.get("IsRemote") is True else "",
+                    "employment_type": j.get("EmploymentType") or j.get("employmentType") or "",
+                    "posted_at": parse_to_iso(pub_d),
+                    "updated_at": "",
+                    "raw_timestamp": str(pub_d),
+                    "content": clean_html(j.get("Description", "")) if full_content else "",
+                    "extracted_at": now_iso,
+                })
+            if extracted or isinstance(blob.get("Jobs"), list):
+                return 200, extracted
 
         # Fallback to jsonld if present
-        ld_jobs = extract_jsonld_job_postings(html)
+        ld_jobs = extract_jsonld_job_postings(html_p)
         for j in ld_jobs:
-            title = j.get("title", "").strip()
+            title = (j.get("title") or "").strip()
             loc_obj = j.get("jobLocation", {}).get("address", {}) if isinstance(j.get("jobLocation"), dict) else {}
             loc = f"{loc_obj.get('addressLocality', '')}, {loc_obj.get('addressRegion', '')}".strip(", ")
             u = j.get("url") or url_html
@@ -2779,7 +3902,7 @@ async def extract_paylocity(http: AsyncHTTPClient, slug: str, full_content: bool
                 "company_slug": slug,
                 "title": title,
                 "location": loc,
-                "is_us": 1 if is_us_location(loc, extra_text=title) else 0,
+                "is_us": 1 if _is_us_job(loc, extra_text=title) else 0,
                 "apply_url": u,
                 "department": "",
                 "office": "",
@@ -2831,80 +3954,95 @@ async def extract_dayforce(http: AsyncHTTPClient, slug_or_url: str, full_content
     extracted: List[Dict[str, Any]] = []
     seen_ids = set()
 
-    # 1. Dayforce Geo Search API with CSRF token (paginated)
+    # 1. Discover cultures + real company name via sitecontext
+    cultures = [culture]
+    ctx_st, ctx_data = await http.get_json(f"https://jobs.dayforcehcm.com/api/geo/{tenant}/sitecontext/{tenant}/{site}/en-US", max_retries=1)
+    if ctx_st == 200 and isinstance(ctx_data, dict):
+        real_co = str(ctx_data.get("candidateCorrespondenceClientName") or "").strip()
+        if real_co and not _is_garbage_company_name(real_co):
+            company_name = real_co
+        ctx_cultures = [str(c).strip() for c in (ctx_data.get("isoCultureCodes") or []) if isinstance(c, str) and c.strip()]
+        if ctx_cultures:
+            # Put preferred culture first, then any additional languages (capped at 4).
+            ordered = ([culture] if culture in ctx_cultures else []) + [c for c in ctx_cultures if c != culture]
+            cultures = list(dict.fromkeys(ordered))[:4]
+
+    # 2. Dayforce Geo Search API with CSRF token (paginated across discovered cultures)
     csrf_st, csrf_data = await http.get_json("https://jobs.dayforcehcm.com/api/auth/csrf")
     csrf_token = csrf_data.get("csrfToken") if (csrf_st == 200 and isinstance(csrf_data, dict)) else ""
-
     headers = {"X-CSRF-TOKEN": csrf_token, "Content-Type": "application/json"} if csrf_token else {"Content-Type": "application/json"}
     search_url = f"https://jobs.dayforcehcm.com/api/geo/{tenant}/jobposting/search"
     st = 0
-    offset = 0
-    max_pages = 20  # up to 500 postings per board
-    for _ in range(max_pages):
-        body = {
-            "clientNamespace": tenant,
-            "jobBoardCode": site,
-            "cultureCode": culture,
-            "paginationStart": offset,
-        }
-        st, res = await http.post_json(search_url, body, headers=headers)
-        if st != 200 or not isinstance(res, dict):
-            break
-        postings = res.get("jobPostings") or []
-        if not postings:
-            break
-        for p in postings:
-            jid = str(p.get("jobPostingId") or "")
-            if not jid or jid in seen_ids:
-                continue
-            seen_ids.add(jid)
-            title = (p.get("jobTitle") or "").strip()
-            loc_list = p.get("postingLocations") or []
-            loc_strs = []
-            has_us = False
-            for a in loc_list:
-                if isinstance(a, dict):
-                    cc = str(a.get("isoCountryCode") or "").upper()
-                    if cc == "US":
-                        has_us = True
-                    parts = [a.get("cityName", ""), a.get("stateCode", ""), a.get("isoCountryCode", "")]
-                    loc_strs.append(", ".join([pt for pt in parts if pt]))
-            loc = "; ".join(loc_strs)
-            is_us = has_us or is_us_location(loc, extra_text=title)
-            created = p.get("postingStartTimestampUTC") or ""
-            apply_u = f"https://jobs.dayforcehcm.com/{culture}/{tenant}/{site}/jobs/{jid}"
-            extracted.append({
-                "job_id": f"dayforce_{tenant}_{jid}",
-                "platform": "dayforce",
-                "company_name": company_name,
-                "company_slug": tenant,
-                "title": title,
-                "location": loc,
-                "is_us": 1 if is_us else 0,
-                "apply_url": apply_u,
-                "department": "",
-                "office": "Remote" if p.get("hasVirtualLocation") else "",
-                "employment_type": "",
-                "posted_at": parse_to_iso(created),
-                "updated_at": "",
-                "raw_timestamp": str(created),
-                "content": clean_html(p.get("jobDescription", ""))[:12000],
-                "extracted_at": now_iso,
-            })
-        max_count = int(res.get("maxCount") or 0)
-        offset += len(postings)
-        if offset >= max_count:
-            break
+    max_pages = 80  # up to 2,000 postings per culture
+    for cult in cultures:
+        offset = 0
+        for _ in range(max_pages):
+            body = {
+                "clientNamespace": tenant,
+                "jobBoardCode": site,
+                "cultureCode": cult,
+                "paginationStart": offset,
+            }
+            st, res = await http.post_json(search_url, body, headers=headers)
+            if st != 200 or not isinstance(res, dict):
+                break
+            postings = res.get("jobPostings") or []
+            if not postings:
+                break
+            for p in postings:
+                jid = str(p.get("jobPostingId") or "")
+                if not jid or jid in seen_ids:
+                    continue
+                seen_ids.add(jid)
+                title = (p.get("jobTitle") or "").strip()
+                loc_list = p.get("postingLocations") or []
+                loc_strs = []
+                ccs: set = set()
+                for a in loc_list:
+                    if isinstance(a, dict):
+                        cc = str(a.get("isoCountryCode") or "").upper()
+                        if cc:
+                            ccs.add(cc)
+                        parts = [a.get("cityName", ""), a.get("stateCode", ""), cc]
+                        loc_strs.append(", ".join([pt for pt in parts if pt]))
+                loc = "; ".join(loc_strs)
+                cc_one = "US" if "US" in ccs else (next(iter(ccs)) if len(ccs) == 1 else "")
+                is_us = _is_us_job(loc, extra_text=title, country_code=cc_one)
+                created = p.get("postingStartTimestampUTC") or ""
+                apply_u = f"https://jobs.dayforcehcm.com/{cult}/{tenant}/{site}/jobs/{jid}"
+                extracted.append({
+                    "job_id": f"dayforce_{tenant}_{jid}",
+                    "platform": "dayforce",
+                    "company_name": company_name,
+                    "company_slug": tenant,
+                    "title": title,
+                    "location": loc,
+                    "is_us": 1 if is_us else 0,
+                    "apply_url": apply_u,
+                    "department": "",
+                    "office": "Remote" if p.get("hasVirtualLocation") else "",
+                    "work_mode": "Remote" if p.get("hasVirtualLocation") else "",
+                    "employment_type": "",
+                    "posted_at": parse_to_iso(created),
+                    "updated_at": "",
+                    "raw_timestamp": str(created),
+                    "content": clean_html(p.get("jobDescription", ""))[:12000],
+                    "extracted_at": now_iso,
+                })
+            max_count = int(res.get("maxCount") or 0)
+            offset += len(postings)
+            if max_count and offset >= max_count:
+                break
     if extracted or st == 200:
         return 200, extracted
 
-    # 2. HTML scraping fallback
+    # 3. HTML scraping fallback
     url_html = f"https://jobs.dayforcehcm.com/{culture}/{tenant}/{site}"
-    st_h, html = await http.get_text(url_html)
-    if st_h == 200 and html:
+    st_h, html_t = await http.get_text(url_html)
+    if st_h == 200 and html_t:
         matches = re.findall(
             r'href=[\"\'](/[^/]+/[^/]+/[^/]+/jobs/(\d+))[\"\'][^>]*>([^<]+)</a>',
-            html, re.I
+            html_t, re.I,
         )
         for path, jid, title in matches:
             t_clean = title.strip()
@@ -2929,6 +4067,9 @@ async def extract_dayforce(http: AsyncHTTPClient, slug_or_url: str, full_content
         return 200, extracted
 
     return st if st else st_h, []
+
+
+_UKG_WORKPLACES = {0: "Hybrid", 1: "Onsite", 2: "Remote"}
 
 
 async def extract_ukg(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
@@ -2963,43 +4104,87 @@ async def extract_ukg(http: AsyncHTTPClient, slug_or_url: str, full_content: boo
     if _is_garbage_company_name(company_name):
         company_name = tenant.replace("-", " ").title()
     now_iso = datetime.now(timezone.utc).isoformat()
-    extracted = []
+    extracted: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+    load_url = ""
 
-    # If guid is missing, try discovering from tenant page
+    # Discover guid & canonical loadUrl from board HTML when missing
     if not guid:
         for try_host in (host, "recruiting.ultipro.com"):
-            st, html = await http.get_text(f"https://{try_host}/{tenant}")
-            if st == 200 and html:
-                m = re.search(r'/JobBoard/([a-zA-Z0-9-]+)', html)
+            st_b, html_b = await http.get_text(f"https://{try_host}/{tenant}")
+            if st_b == 200 and html_b:
+                m_lu = re.search(r'\bloadUrl:\s*"([^"]+)"', html_b)
+                if m_lu:
+                    load_url = urljoin(f"https://{try_host}/", html.unescape(m_lu.group(1)))
+                m = re.search(r'/JobBoard/([a-zA-Z0-9-]+)', html_b)
                 if m:
                     guid = m.group(1)
                     host = try_host
                     break
 
-    # If we have guid, use LoadSearchResults JSON API
+    # Paginated LoadSearchResults JSON API (sorted postedDateDesc)
     if guid:
-        search_url = f"https://{host}/{tenant}/JobBoard/{guid}/JobBoardView/LoadSearchResults"
-        body = {"opportunitySearch": {"Top": 50, "Skip": 0}}
-        st, data = await http.post_json(search_url, body)
-        if st == 200 and isinstance(data, dict):
+        search_url = load_url or f"https://{host}/{tenant}/JobBoard/{guid}/JobBoardView/LoadSearchResults"
+        page_size = 50
+        skip = 0
+        for _ in range(40):  # up to 2,000 postings
+            body = {
+                "opportunitySearch": {
+                    "Top": page_size,
+                    "Skip": skip,
+                    "QueryString": "",
+                    "OrderBy": [{"Value": "postedDateDesc", "PropertyName": "PostedDate", "Ascending": False}],
+                    "OrderByKey": None,
+                    "Filters": [],
+                    "Coordinates": None,
+                    "Extent": None,
+                    "ProximitySearchType": 0,
+                }
+            }
+            st, data = await http.post_json(search_url, body, headers={"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"})
+            if st != 200 or not isinstance(data, dict):
+                break
             opps = data.get("opportunities") or []
+            if not opps:
+                break
             for o in opps:
+                if not isinstance(o, dict):
+                    continue
                 jid = str(o.get("Id") or "")
+                if not jid or jid in seen_ids:
+                    continue
+                seen_ids.add(jid)
                 title = (o.get("Title") or "").strip()
                 locs = o.get("Locations") or []
-                loc_str = ""
-                if locs and isinstance(locs, list):
-                    l_first = locs[0] if isinstance(locs[0], dict) else {}
-                    addr = l_first.get("Address") or {} if isinstance(l_first.get("Address"), dict) else {}
-                    city = addr.get("City") or ""
-                    state = (addr.get("State") or {}).get("Name", "") if isinstance(addr.get("State"), dict) else ""
-                    country = (addr.get("Country") or {}).get("Name", "") if isinstance(addr.get("Country"), dict) else ""
-                    parts = [city, state, country]
-                    loc_str = ", ".join([p for p in parts if p]) or (l_first.get("LocalizedName") or "")
+                loc_strs: List[str] = []
+                ccs: set = set()
+                if isinstance(locs, list):
+                    for l_entry in locs:
+                        if not isinstance(l_entry, dict):
+                            continue
+                        addr = l_entry.get("Address") if isinstance(l_entry.get("Address"), dict) else {}
+                        city = str(addr.get("City") or "").strip()
+                        st_obj = addr.get("State") if isinstance(addr.get("State"), dict) else {}
+                        state = str(st_obj.get("Code") or st_obj.get("Name") or "").strip()
+                        co_obj = addr.get("Country") if isinstance(addr.get("Country"), dict) else {}
+                        country = str(co_obj.get("Name") or "").strip()
+                        co_code = str(co_obj.get("Code") or "").strip().upper()
+                        if co_code:
+                            ccs.add(co_code)
+                        s = ", ".join(dict.fromkeys(p for p in (l_entry.get("LocalizedName"), city, state, country) if p and str(p).strip()))
+                        if s:
+                            loc_strs.append(s)
+                loc_str = "; ".join(dict.fromkeys(loc_strs))
+                cc = "US" if any(c in ("US", "USA") for c in ccs) else (next(iter(ccs)) if len(ccs) == 1 else "")
                 created = o.get("PostedDate") or ""
                 desc = o.get("BriefDescription") or ""
+                lt = o.get("JobLocationType")
+                work_mode = _UKG_WORKPLACES.get(lt, "") if isinstance(lt, int) and not isinstance(lt, bool) else ""
+                if not work_mode and "remote" in loc_str.lower():
+                    work_mode = "Remote"
+                ft = o.get("FullTime")
+                emp_type = "FULL_TIME" if ft is True else ("PART_TIME" if ft is False else "")
                 apply_u = f"https://{host}/{tenant}/JobBoard/{guid}/OpportunityDetail?opportunityId={jid}"
-                is_rem = "remote" in title.lower() or "remote" in loc_str.lower() or is_us_location(loc_str, extra_text=title)
                 extracted.append({
                     "job_id": f"ukg_{tenant}_{jid}",
                     "platform": "ukg",
@@ -3007,40 +4192,46 @@ async def extract_ukg(http: AsyncHTTPClient, slug_or_url: str, full_content: boo
                     "company_slug": tenant,
                     "title": title,
                     "location": loc_str,
-                    "is_us": 1 if is_rem else 0,
+                    "is_us": 1 if _is_us_job(loc_str, extra_text=title, country_code=cc) else 0,
                     "apply_url": apply_u,
-                    "department": "",
-                    "office": "Remote" if "remote" in loc_str.lower() else "",
-                    "employment_type": "",
+                    "department": str(o.get("JobCategoryName") or "").strip(),
+                    "office": work_mode,
+                    "work_mode": work_mode,
+                    "employment_type": emp_type,
                     "posted_at": parse_to_iso(created),
                     "updated_at": "",
                     "raw_timestamp": str(created),
                     "content": clean_html(desc) if full_content else "",
                     "extracted_at": now_iso,
                 })
-            if extracted:
-                if _is_garbage_company_name(company_name):
-                    for o in opps[:3]:
-                        org = _extract_org_from_text(o.get("BriefDescription") or "")
-                        if org:
-                            for rec in extracted:
-                                rec["company_name"] = org
-                            break
-                return 200, extracted
+            total = data.get("totalCount")
+            skip += len(opps)
+            if isinstance(total, int) and skip >= total:
+                break
+            if len(opps) < page_size:
+                break
+        if extracted:
+            if _is_garbage_company_name(company_name):
+                for rec in extracted[:3]:
+                    org = _extract_org_from_text(rec.get("content") or "")
+                    if org:
+                        for r2 in extracted:
+                            r2["company_name"] = org
+                        break
+            return 200, extracted
 
     # Fallback to HTML scraping
     url_html = f"https://{host}/{tenant}/JobBoard"
-    st_h, html = await http.get_text(url_html)
-    if st_h == 200 and html:
+    st_h, html_t = await http.get_text(url_html)
+    if st_h == 200 and html_t:
         matches = re.findall(
             r'href=[\"\'](/[^/]+/JobBoard/[^/]+/OpportunityDetail\?opportunityId=([a-zA-Z0-9_-]+))[\"\'][^>]*>([^<]+)</a>',
-            html, re.I
+            html_t, re.I,
         )
-        seen = set()
         for path, jid, title in matches:
-            if jid in seen:
+            if jid in seen_ids:
                 continue
-            seen.add(jid)
+            seen_ids.add(jid)
             t_clean = title.strip()
             extracted.append({
                 "job_id": f"ukg_{tenant}_{jid}",
@@ -3065,7 +4256,7 @@ async def extract_ukg(http: AsyncHTTPClient, slug_or_url: str, full_content: boo
     return 0, []
 
 
-_SF_MAX_JOBS = 500
+_SF_MAX_JOBS = 1000
 _SF_MAX_BYTES = 4_000_000
 _SF_GOOGLE_NS = {"g": "http://base.google.com/ns/1.0"}
 _SF_TEMPLATE_TOKEN_RE = re.compile(r"\[\[([^\[\]]+)\]\]")
@@ -3487,339 +4678,1593 @@ async def extract_successfactors(http: AsyncHTTPClient, slug: str, full_content:
     return status, []
 
 
+_WD_PAGE_LIMIT = 20
+_WD_QUERY_TOTAL_CAP = 2000
+_WD_MAX_SUBDIV_DEPTH = 3
+_WD_MAX_REQUESTS = 180
+_WD_FACET_VALUE_CAP = 55
+_WD_SUBDIVISION_FACETS = (
+    "jobFamilyGroup",
+    "timeType",
+    "locationCountry",
+    "Location_Country",
+    "locationRegionStateProvince",
+    "Location_Region_State_Province",
+    "locations",
+    "workerSubType",
+)
+_WD_IGNORED_FACETS = frozenset({"distance"})
+_WD_POSTING_COUNTER_RE = re.compile(r"-\d{1,3}$")
+_WD_LOC_ROLLUP_RE = re.compile(r"^\s*\d+\s+Locations?\s*$", re.IGNORECASE)
+_WD_EMP_MAP = {
+    "full time": "FULL_TIME", "full_time": "FULL_TIME", "fulltime": "FULL_TIME",
+    "part time": "PART_TIME", "part_time": "PART_TIME", "parttime": "PART_TIME",
+    "fixed term": "CONTRACT", "contract": "CONTRACT",
+    "intern": "INTERN", "internship": "INTERN", "temporary": "TEMPORARY",
+}
+
+
+def _wd_norm_work_mode(val: Any) -> str:
+    if not isinstance(val, str) or not val.strip():
+        return ""
+    norm = val.strip().lower()
+    if norm in ("remote", "fully remote", "100% remote", "work from home", "telecommute", "telework"):
+        return "remote"
+    if "hybrid" in norm:
+        return "hybrid"
+    if norm in ("on-site", "onsite", "in office", "in-office", "office"):
+        return "onsite"
+    if "remote" in norm:
+        return "remote"
+    if "site" in norm or "office" in norm:
+        return "onsite"
+    return ""
+
+
+def _wd_canonical_path(bullet_fields: Any, external_path: str) -> str:
+    if not external_path or not isinstance(bullet_fields, list):
+        return external_path
+    final_seg = external_path.strip().rstrip("/").rsplit("/", 1)[-1].casefold()
+    has_whole = False
+    has_counted = False
+    for val in bullet_fields:
+        if not isinstance(val, str):
+            continue
+        cleaned = val.strip()
+        if not cleaned or len(cleaned) > 64 or not any(c.isdigit() for c in cleaned):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", cleaned):
+            continue
+        marker = cleaned.casefold()
+        if final_seg.endswith(f"_{marker}"):
+            has_whole = True
+        elif re.fullmatch(rf".*_{re.escape(marker)}-\d{{1,3}}", final_seg):
+            has_counted = True
+    if not has_whole and has_counted:
+        return _WD_POSTING_COUNTER_RE.sub("", external_path.strip().rstrip("/"))
+    return external_path
+
+
+def _wd_facet_values(facets: Any) -> Dict[str, List[Tuple[str, int]]]:
+    found: Dict[str, List[Tuple[str, int]]] = {}
+    if not isinstance(facets, list):
+        return found
+    for facet in facets:
+        if not isinstance(facet, dict):
+            continue
+        values = [v for v in (facet.get("values") or []) if isinstance(v, dict)]
+        nested = [v for v in values if v.get("facetParameter")]
+        if nested:
+            for p, items in _wd_facet_values(nested).items():
+                found.setdefault(p, items)
+            continue
+        param = facet.get("facetParameter")
+        if not isinstance(param, str) or not param or param in _WD_IGNORED_FACETS:
+            continue
+        items: List[Tuple[str, int]] = []
+        for v in values:
+            vid = v.get("id")
+            try:
+                cnt = int(v.get("count") or 0)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(vid, str) and vid and cnt > 0:
+                items.append((vid, cnt))
+        if items:
+            found.setdefault(param, items)
+    return found
+
+
+def _wd_pick_facet(facets: Any, applied: set, size: int) -> Optional[Tuple[str, List[Tuple[str, int]]]]:
+    by_param = {
+        p: items for p, items in _wd_facet_values(facets).items()
+        if p not in applied and len(items) >= 2
+    }
+    if not by_param:
+        return None
+    rank = {p: i for i, p in enumerate(_WD_SUBDIVISION_FACETS)}
+    complete = {
+        p: items for p, items in by_param.items()
+        if sum(c for _, c in items) >= size * 0.99
+        and (len(items) < _WD_FACET_VALUE_CAP or sum(c for _, c in items) <= size * 1.01)
+    }
+    if complete:
+        exact = {p: items for p, items in complete.items() if sum(c for _, c in items) <= size * 1.01}
+        pool = exact or complete
+        param = min(pool, key=lambda p: (rank.get(p, len(rank)), -len(pool[p])))
+        return param, pool[param]
+    param = max(
+        by_param,
+        key=lambda p: (
+            not (len(by_param[p]) >= _WD_FACET_VALUE_CAP and sum(c for _, c in by_param[p]) > size),
+            min(sum(c for _, c in by_param[p]), size),
+            -rank.get(p, len(rank)),
+            len(by_param[p]),
+        ),
+    )
+    return param, by_param[param]
+
+
+def _wd_tenant_gone(status: int, body: str) -> bool:
+    if status not in (401, 403, 410, 422):
+        return False
+    try:
+        payload = json.loads(body) if body else {}
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    code = payload.get("errorCode")
+    msg = str(payload.get("message") or "").strip().casefold()
+    if status == 410 and code == "ERR_TENANT_MIGRATED":
+        return True
+    if status == 422 and code == "HTTP_422":
+        return True
+    if status == 401 and code == "HTTP_401" and msg.startswith("unable to verify credentials for system account"):
+        return True
+    if status == 403 and code == "S22" and msg == "permission denied":
+        return True
+    return False
+
+
 async def extract_workday(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
     """
     Extracts live jobs from Workday via CXS REST API (https://{host}/wday/cxs/{company}/{site}/jobs).
-    Supports either full board_url or tenant/instance/site slug formats.
+    Supports full board URLs (myworkdayjobs.com & myworkdaysite.com) or tenant/instance/site slugs.
+    Paginates past 20 rows and subdivides by facets when reported total hits the 2,000 cap.
     """
-    api_url = None
-    company_slug = slug_or_url
     host = ""
+    company = ""
     site = ""
-    company_name = slug_or_url.split("/")[0].title()
+    raw = (slug_or_url or "").strip()
 
-    if slug_or_url.startswith("http"):
-        parsed = urlparse(slug_or_url)
+    if raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
         host = parsed.netloc
-        site = parsed.path.strip("/")
-        company = host.split(".")[0]
-        company_slug = company
-        company_name = company.replace("-", " ").title()
-        api_url = f"https://{host}/wday/cxs/{company}/{site}/jobs"
-    elif "/" in slug_or_url:
-        parts = slug_or_url.strip("/").split("/")
+        path_parts = [p for p in parsed.path.strip("/").split("/") if p]
+        if path_parts and re.fullmatch(r"[a-z]{2}-[A-Z]{2}", path_parts[0]):
+            path_parts = path_parts[1:]
+        if "myworkdaysite.com" in host.lower() and len(path_parts) >= 3 and path_parts[0].lower() == "recruiting":
+            company, site = path_parts[1], path_parts[2]
+            base_url = f"https://{host}/recruiting/{company}/{site}"
+        else:
+            company = host.split(".")[0]
+            site = path_parts[0] if path_parts else "external"
+            base_url = f"https://{host}/{site}"
+    elif "/" in raw:
+        parts = raw.strip("/").split("/")
         if len(parts) >= 3:
             company, instance, site = parts[0], parts[1], parts[2]
             host = f"{company}.{instance}.myworkdayjobs.com"
-            company_slug = company
-            company_name = company.replace("-", " ").title()
-            api_url = f"https://{host}/wday/cxs/{company}/{site}/jobs"
-        elif len(parts) == 2:
+        else:
             company, site = parts[0], parts[1]
             host = f"{company}.myworkdayjobs.com"
-            company_slug = company
-            company_name = company.replace("-", " ").title()
-            api_url = f"https://{host}/wday/cxs/{company}/{site}/jobs"
+        base_url = f"https://{host}/{site}"
     else:
-        company = slug_or_url
+        company = raw
         site = "external"
         host = f"{company}.myworkdayjobs.com"
-        company_slug = company
-        company_name = company.replace("-", " ").title()
-        api_url = f"https://{host}/wday/cxs/{company}/{site}/jobs"
+        base_url = f"https://{host}/{site}"
 
-    status, data = await http.post_json(api_url, {"appliedFacets": {}, "limit": 20, "offset": 0})
-    if status != 200 or not isinstance(data, dict):
-        return status, []
+    if not host or not company or not site:
+        return 0, []
 
-    postings = data.get("jobPostings") or []
-    extracted = []
+    company_slug = company
+    company_name = company.replace("-", " ").title()
+    detail_prefix = f"https://{host}/wday/cxs/{company}/{site}"
+    api_url = f"{detail_prefix}/jobs"
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+    deadline = time.monotonic() + 12.0
+    # Reserve 3s for inline detail startDate/JD enrichment when full_content=True.
+    list_deadline = deadline - 3.0 if full_content else deadline
+    sem = asyncio.Semaphore(6)
+    req_count = 0
+    seen: Dict[str, Dict[str, Any]] = {}
     now_iso = datetime.now(timezone.utc).isoformat()
+    first_status = 0
 
-    for p in postings:
-        title = p.get("title", "").strip()
-        loc = p.get("locationsText") or ""
-        bullets = p.get("bulletFields") or []
-        if not loc and len(bullets) > 1:
-            loc = bullets[1]
-        ext_path = p.get("externalPath") or ""
-        job_id = ext_path.split("_")[-1] if "_" in ext_path else str(hash(title))
-        apply_url = f"https://{host}/{site}{ext_path}" if host and site else ext_path
-        date_p = p.get("postedOn") or ""
+    def _absorb(postings: List[Dict[str, Any]]) -> None:
+        for p in postings:
+            if not isinstance(p, dict):
+                continue
+            title = str(p.get("title") or "").strip()
+            ext_path = str(p.get("externalPath") or "").strip()
+            bullets = p.get("bulletFields") or []
+            canon = _wd_canonical_path(bullets, ext_path)
+            if canon:
+                key = f"{host.lower()}{canon.rstrip('/')}"
+                job_id_suffix = canon.rstrip("/").rsplit("_", 1)[-1] if "_" in canon else canon.rstrip("/").rsplit("/", 1)[-1]
+            else:
+                key = f"{host.lower()}:{title}"
+                job_id_suffix = str(hash(title) & 0xffffffff)
+            if key in seen:
+                continue
+            loc = str(p.get("locationsText") or "").strip()
+            if not loc and isinstance(bullets, list) and len(bullets) > 1:
+                cand = str(bullets[1] or "").strip()
+                if cand:
+                    loc = cand
+            is_rollup = bool(_WD_LOC_ROLLUP_RE.match(loc))
+            time_type = str(p.get("timeType") or "").strip()
+            emp_type = ""
+            if time_type:
+                nt = time_type.lower().replace("-", " ")
+                emp_type = _WD_EMP_MAP.get(nt, "")
+                if not emp_type:
+                    for needle, mapped in _WD_EMP_MAP.items():
+                        if needle in nt:
+                            emp_type = mapped
+                            break
+                if not emp_type:
+                    emp_type = time_type
+            work_mode = _wd_norm_work_mode(p.get("remoteType"))
+            dept = str(p.get("jobFamilyGroup") or "").strip()
+            date_p = str(p.get("postedOn") or "").strip()
+            posted_iso = parse_to_iso(date_p)
+            apply_url = f"{base_url}{ext_path}" if ext_path else base_url
+            is_us = 0 if is_rollup else (1 if _is_us_job(loc, extra_text=title) else 0)
+            seen[key] = {
+                "job_id": f"workday_{company_slug}_{job_id_suffix}",
+                "platform": "workday",
+                "company_name": company_name,
+                "company_slug": company_slug,
+                "title": title,
+                "location": loc,
+                "is_us": is_us,
+                "apply_url": apply_url,
+                "department": dept,
+                "office": "Remote" if work_mode == "remote" else "",
+                "employment_type": emp_type,
+                "work_mode": work_mode,
+                "posted_at": posted_iso,
+                "updated_at": "",
+                "raw_timestamp": date_p,
+                "date_source": "workday_relative" if posted_iso else "",
+                "content": "",
+                "extracted_at": now_iso,
+                "_ext_path": ext_path,
+            }
 
-        extracted.append({
-            "job_id": f"workday_{company_slug}_{job_id}",
-            "platform": "workday",
-            "company_name": company_name,
-            "company_slug": company_slug,
-            "title": title,
-            "location": loc,
-            "is_us": 1 if is_us_location(loc, extra_text=title) else 0,
-            "apply_url": apply_url,
-            "department": "",
-            "office": "",
-            "employment_type": "",
-            "posted_at": parse_to_iso(date_p),
-            "updated_at": "",
-            "raw_timestamp": str(date_p),
-            "content": "",
-            "extracted_at": now_iso,
-        })
+    async def _query(applied_facets: Dict[str, List[str]], offset: int) -> Tuple[int, Optional[Dict[str, Any]]]:
+        nonlocal req_count
+        if req_count >= _WD_MAX_REQUESTS or time.monotonic() >= list_deadline:
+            return 0, None
+        req_count += 1
+        body = {"appliedFacets": applied_facets, "limit": _WD_PAGE_LIMIT, "offset": offset, "searchText": ""}
+        async with sem:
+            st, txt, _ = await http.request_raw("POST", api_url, headers=hdrs, json_data=body, follow_redirects=True)
+        if st == 200 and txt:
+            try:
+                data = json.loads(txt)
+                if isinstance(data, dict):
+                    return 200, data
+            except ValueError:
+                return 0, None
+        if offset == 0 and not applied_facets and _wd_tenant_gone(st, txt):
+            return 404, None
+        return st, None
 
+    async def _fan_out(applied_facets: Dict[str, List[str]], total: int) -> None:
+        offsets = list(range(_WD_PAGE_LIMIT, min(total, _WD_QUERY_TOTAL_CAP), _WD_PAGE_LIMIT))
+        if not offsets:
+            return
+        results = await asyncio.gather(*(_query(applied_facets, o) for o in offsets), return_exceptions=True)
+        for res in results:
+            if isinstance(res, tuple) and res[0] == 200 and isinstance(res[1], dict):
+                _absorb(res[1].get("jobPostings") or [])
+
+    async def _exhaust(applied_facets: Dict[str, List[str]], depth: int) -> None:
+        nonlocal first_status
+        st, data = await _query(applied_facets, 0)
+        if depth == 0 and not applied_facets:
+            first_status = st
+        if st != 200 or not isinstance(data, dict):
+            return
+        _absorb(data.get("jobPostings") or [])
+        total = int(data.get("total") or 0)
+        if total <= _WD_PAGE_LIMIT:
+            return
+        if total == _WD_QUERY_TOTAL_CAP and depth < _WD_MAX_SUBDIV_DEPTH and time.monotonic() < list_deadline and req_count < _WD_MAX_REQUESTS:
+            picked = _wd_pick_facet(data.get("facets") or [], set(applied_facets), total)
+            if picked is not None:
+                param, vals = picked
+                tasks = [
+                    _exhaust({**applied_facets, param: [vid]}, depth + 1)
+                    for vid, _ in vals
+                ]
+                await asyncio.gather(*tasks, return_exceptions=True)
+                return
+        await _fan_out(applied_facets, total)
+
+    await _exhaust({}, 0)
+    if first_status != 200 and not seen:
+        return first_status, []
+
+    extracted = sorted(
+        seen.values(),
+        key=lambda r: (bool(r.get("posted_at")), r.get("posted_at") or ""),
+        reverse=True,
+    )
+    if full_content and extracted and time.monotonic() < deadline:
+        detail_sem = asyncio.Semaphore(4)
+        detail_targets = [r for r in extracted[:40] if r.get("_ext_path")]
+
+        async def _enrich(rec: Dict[str, Any]) -> None:
+            if time.monotonic() >= deadline:
+                return
+            ext_p = rec.get("_ext_path") or ""
+            d_url = f"{detail_prefix}{ext_p}"
+            async with detail_sem:
+                st, d_data = await http.get_json(d_url, headers={"Accept": "application/json"}, max_retries=1)
+            if st != 200 or not isinstance(d_data, dict):
+                return
+            info = d_data.get("jobPostingInfo")
+            if not isinstance(info, dict):
+                return
+            org = d_data.get("hiringOrganization")
+            if isinstance(org, dict) and str(org.get("name") or "").strip():
+                rec["company_name"] = str(org["name"]).strip()
+            for dk in ("jobDescription", "externalJobDescription", "description"):
+                dv = info.get(dk)
+                if isinstance(dv, str) and dv.strip():
+                    rec["content"] = clean_html(dv)[:25_000]
+                    break
+            addl = info.get("additionalLocations")
+            locs = []
+            for lv in [info.get("location"), *(addl if isinstance(addl, list) else [])]:
+                txt_l = lv.get("descriptor") if isinstance(lv, dict) else lv
+                if isinstance(txt_l, str) and txt_l.strip() and txt_l.strip() not in locs:
+                    locs.append(txt_l.strip())
+            if locs:
+                rec["location"] = " | ".join(locs)
+                entry = info.get("jobRequisitionLocation") if isinstance(info.get("jobRequisitionLocation"), dict) else {}
+                c_obj = entry.get("country") if isinstance(entry.get("country"), dict) else (info.get("country") if isinstance(info.get("country"), dict) else {})
+                cc = str(c_obj.get("alpha2Code") or "").strip().upper()
+                rec["is_us"] = 1 if _is_us_job(rec["location"], extra_text=rec["title"], country_code=cc) else 0
+            if info.get("remoteType"):
+                wm = _wd_norm_work_mode(info["remoteType"])
+                if wm:
+                    rec["work_mode"] = wm
+            if info.get("startDate"):
+                rec["posted_at"] = parse_to_iso(info["startDate"])
+                rec["raw_timestamp"] = str(info["startDate"])
+                rec["date_source"] = "ats_api"
+
+        await asyncio.gather(*(_enrich(r) for r in detail_targets), return_exceptions=True)
+
+    for rec in extracted:
+        rec.pop("_ext_path", None)
     return 200, extracted
+
+
+_ADP_PAGE_LIMIT = 100
+_ADP_MAX_JOBS = 2000
+_ADP_SWAPPED_RATIO = 2.0
+_ADP_SALARY_PERIODS = {
+    "AN": "year", "ANNUAL": "year", "ANNUALLY": "year", "YEAR": "year",
+    "HR": "hour", "HOURLY": "hour", "HOUR": "hour",
+    "DA": "day", "DAILY": "day", "DAY": "day",
+    "WK": "week", "WEEKLY": "week", "WEEK": "week",
+    "MO": "month", "MONTHLY": "month", "MONTH": "month",
+}
+_ADP_EMP_PATTERNS = (
+    ("intern", "INTERN"), ("temporary", "TEMPORARY"), ("seasonal", "TEMPORARY"),
+    ("contract", "CONTRACT"), ("part-time", "PART_TIME"), ("part time", "PART_TIME"),
+    ("full-time", "FULL_TIME"), ("full time", "FULL_TIME"), ("regular", "FULL_TIME"),
+)
+
+
+def _adp_custom_str(item: Dict[str, Any], code: str) -> str:
+    cfg = item.get("customFieldGroup")
+    fields = cfg.get("stringFields") if isinstance(cfg, dict) else None
+    if not isinstance(fields, list):
+        return ""
+    for f in fields:
+        if isinstance(f, dict) and (f.get("nameCode") or {}).get("codeValue") == code:
+            v = f.get("stringValue")
+            return str(v).strip() if v is not None else ""
+    return ""
+
+
+def _adp_custom_code(item: Dict[str, Any], code: str) -> Tuple[str, str]:
+    cfg = item.get("customFieldGroup")
+    fields = cfg.get("codeFields") if isinstance(cfg, dict) else None
+    if not isinstance(fields, list):
+        return "", ""
+    for f in fields:
+        if isinstance(f, dict) and (f.get("nameCode") or {}).get("codeValue") == code:
+            return str(f.get("codeValue") or "").strip(), str(f.get("shortName") or "").strip()
+    return "", ""
+
+
+def _adp_clean_amount(rate: Any) -> Optional[float]:
+    if not isinstance(rate, dict):
+        return None
+    val = rate.get("amountValue")
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    return float(val) if val > 0 else None
 
 
 async def extract_adp(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
     """
     Extracts live jobs from ADP Workforce Now public recruitment API.
-    Handles slug as cid, cid/ccId, or full recruitment board URL.
+    Supports workforcenow.adp.com & workforcenow.cloud.adp.com, full pagination,
+    customFieldGroup metadata, and sanitized pay bounds.
     """
-    raw = slug_or_url.strip()
+    raw = (slug_or_url or "").strip()
+    host = "workforcenow.adp.com"
+    origin = f"https://{host}"
     cid = raw
     ccid = None
-    if "cid=" in raw:
+    lang = "en_US"
+    if raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        if parsed.hostname and parsed.hostname.lower() in ("workforcenow.adp.com", "workforcenow.cloud.adp.com"):
+            host = parsed.hostname.lower()
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+        qs = parse_qs(parsed.query)
+        cid = (qs.get("cid") or [raw])[0].strip()
+        ccid = (qs.get("ccId") or [None])[0]
+        raw_lang = (qs.get("lang") or [""])[0].strip()
+        if raw_lang and raw_lang.lower() not in ("none", "null", "undefined"):
+            lang = raw_lang
+    elif "cid=" in raw:
         qs = parse_qs(urlparse(raw).query)
-        cid = qs.get("cid", [raw])[0]
-        ccid = qs.get("ccId", [None])[0]
+        cid = (qs.get("cid") or [raw])[0].strip()
+        ccid = (qs.get("ccId") or [None])[0]
     elif "/" in raw:
         parts = raw.split("/", 1)
-        cid = parts[0]
-        ccid = parts[1]
+        cid, ccid = parts[0].strip(), parts[1].strip()
 
-    api_url = f"https://workforcenow.adp.com/mascsr/default/careercenter/public/events/staffing/v1/job-requisitions?cid={cid}&lang=en_US&$top=100&$skip=0"
-    if ccid:
-        api_url += f"&ccId={ccid}"
+    if not cid:
+        return 0, []
 
-    status, data = await http.get_json(api_url)
-    if status != 200 or not isinstance(data, dict):
-        return status, []
+    hdrs = {
+        "Accept": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept-Language": lang,
+        "locale": lang,
+        "x-forwarded-host": host,
+    }
+    base_api = f"{origin}/mascsr/default/careercenter/public/events/staffing/v1/job-requisitions"
+    all_items: List[Dict[str, Any]] = []
+    seen_ids = set()
+    offset = 0
+    last_status = 0
+    deadline = time.monotonic() + 12.0
 
-    items = data.get("jobRequisitions") or []
-    extracted = []
-    now_iso = datetime.now(timezone.utc).isoformat()
-    first_item_id = str(items[0].get("itemID") or "") if items else ""
-    company_name = await _resolve_adp_company_name(http, cid, ccid, first_item_id) if items else cid
-
-    for item in items:
-        item_id = str(item.get("itemID") or "")
-        title = (item.get("requisitionTitle") or "").strip()
-        locations = [
-            loc.get("nameCode", {}).get("shortName", "")
-            for loc in item.get("requisitionLocations", [])
-            if isinstance(loc, dict)
-        ]
-        loc_str = "; ".join(filter(None, locations))
-        post_date = item.get("postDate") or ""
-
-        pay = item.get("payGradeRange") or {}
-        min_rate = (pay.get("minimumRate") or {}).get("amountValue")
-        max_rate = (pay.get("maximumRate") or {}).get("amountValue")
-        curr = (pay.get("minimumRate") or {}).get("currencyCode") or (pay.get("maximumRate") or {}).get("currencyCode") or "USD"
-
-        job_url = f"https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid={cid}&jobId={item_id}&lang=en_US"
+    while offset < _ADP_MAX_JOBS and time.monotonic() < deadline:
+        q = {"cid": cid, "lang": lang, "locale": lang, "$top": str(_ADP_PAGE_LIMIT), "$skip": str(offset), "userQuery": ""}
         if ccid:
-            job_url += f"&ccId={ccid}"
+            q["ccId"] = ccid
+        st, data = await http.get_json(f"{base_api}?{urlencode(q)}", headers=hdrs)
+        last_status = st
+        if st != 200 or not isinstance(data, dict):
+            break
+        batch = data.get("jobRequisitions")
+        if not isinstance(batch, list) or not batch:
+            break
+        for it in batch:
+            if not isinstance(it, dict):
+                continue
+            iid = str(it.get("itemID") or "").strip()
+            if iid and iid in seen_ids:
+                continue
+            if iid:
+                seen_ids.add(iid)
+            all_items.append(it)
+        offset += len(batch)
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        total = meta.get("totalNumber")
+        if isinstance(total, int) and offset >= total:
+            break
+        if len(batch) < _ADP_PAGE_LIMIT and not isinstance(total, int):
+            break
 
-        content_raw = ""
-        if full_content and item_id:
-            detail_url = f"https://workforcenow.adp.com/mascsr/default/careercenter/public/events/staffing/v1/job-requisitions/{item_id}?cid={cid}&lang=en_US"
-            d_status, d_data = await http.get_json(detail_url)
-            if d_status == 200 and isinstance(d_data, dict):
-                content_raw = d_data.get("requisitionDescription") or ""
+    if not all_items:
+        return last_status, []
 
-        job_rec = {
+    first_item_id = str(all_items[0].get("itemID") or "")
+    company_name = await _resolve_adp_company_name(http, cid, ccid, first_item_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    extracted: List[Dict[str, Any]] = []
+
+    for item in all_items:
+        item_id = str(item.get("itemID") or "").strip()
+        title = str(item.get("requisitionTitle") or "").strip()
+        if not item_id or not title:
+            continue
+        locations: List[str] = []
+        cc = ""
+        for loc in item.get("requisitionLocations") or []:
+            if not isinstance(loc, dict):
+                continue
+            sn = str((loc.get("nameCode") or {}).get("shortName") or "").strip()
+            if sn and sn not in locations:
+                locations.append(sn)
+            if not cc:
+                addr = loc.get("address") if isinstance(loc.get("address"), dict) else {}
+                raw_cc = str((addr.get("countryCode") or {}).get("codeValue") or "").strip().upper()
+                if len(raw_cc) == 2:
+                    cc = raw_cc
+        loc_str = "; ".join(locations)
+        post_date = item.get("postDate") or ""
+        ext_job_id = _adp_custom_str(item, "ExternalJobID")
+        dept = _adp_custom_str(item, "HomeDepartment")
+        sal_summary = _adp_custom_str(item, "SalaryRange")
+        sal_type_code, sal_type_label = _adp_custom_code(item, "SalaryType")
+        sal_period = _ADP_SALARY_PERIODS.get(sal_type_code.upper()) or _ADP_SALARY_PERIODS.get(sal_type_label.upper()) or ""
+
+        worker_cat = str((item.get("workLevelCode") or {}).get("shortName") or "").strip()
+        emp_type = ""
+        if worker_cat:
+            wc_low = worker_cat.lower()
+            for needle, mapped in _ADP_EMP_PATTERNS:
+                if needle in wc_low:
+                    emp_type = mapped
+                    break
+            if not emp_type:
+                emp_type = worker_cat
+
+        pay = item.get("payGradeRange") if isinstance(item.get("payGradeRange"), dict) else {}
+        min_r = pay.get("minimumRate")
+        max_r = pay.get("maximumRate")
+        min_val = _adp_clean_amount(min_r)
+        max_val = _adp_clean_amount(max_r)
+        curr = ""
+        for r in (min_r, max_r):
+            if isinstance(r, dict):
+                rc = str(r.get("currencyCode") or "").strip().upper()
+                if len(rc) == 3:
+                    curr = rc
+                    break
+        if min_val is not None and max_val is not None and min_val > max_val:
+            if min_val > max_val * _ADP_SWAPPED_RATIO:
+                min_val = None
+                max_val = None
+            else:
+                min_val, max_val = max_val, min_val
+
+        jq = {"cid": cid, "jobId": item_id, "lang": lang}
+        if ccid:
+            jq["ccId"] = ccid
+        job_url = f"{origin}/mascsr/default/mdf/recruitment/recruitment.html?{urlencode(jq)}"
+        work_mode = "remote" if any("remote" in lv.lower() for lv in locations) else ""
+
+        rec: Dict[str, Any] = {
             "job_id": f"adp_{cid}_{item_id}",
             "platform": "adp",
             "company_name": company_name,
             "company_slug": cid,
             "title": title,
             "location": loc_str,
-            "is_us": 1 if is_us_location(loc_str, extra_text=title) else 0,
+            "is_us": 1 if _is_us_job(loc_str, extra_text=title, country_code=cc) else 0,
             "apply_url": job_url,
-            "department": "",
-            "office": "",
-            "employment_type": "",
+            "department": dept,
+            "office": "Remote" if work_mode == "remote" else "",
+            "employment_type": emp_type,
+            "work_mode": work_mode,
             "posted_at": parse_to_iso(post_date),
             "updated_at": parse_to_iso(post_date),
             "raw_timestamp": str(post_date),
-            "content": clean_html(content_raw) if full_content else "",
+            "content": "",
             "extracted_at": now_iso,
+            "_detail_id": ext_job_id or item_id,
+            "_item_id": item_id,
         }
-        if min_rate is not None or max_rate is not None:
-            job_rec["salary_min"] = min_rate
-            job_rec["salary_max"] = max_rate
-            job_rec["salary_currency"] = curr
+        if min_val is not None or max_val is not None:
+            if min_val is not None:
+                rec["salary_min"] = min_val
+            if max_val is not None:
+                rec["salary_max"] = max_val
+            rec["salary_currency"] = curr or "USD"
+            if sal_period:
+                rec["salary_period"] = sal_period
+            if sal_summary:
+                rec["salary"] = sal_summary
+        extracted.append(rec)
 
-        extracted.append(job_rec)
+    if full_content and extracted and time.monotonic() < deadline:
+        detail_sem = asyncio.Semaphore(6)
 
-    return status, extracted
+        async def _enrich(rec: Dict[str, Any]) -> None:
+            if time.monotonic() >= deadline:
+                return
+            did = rec.get("_detail_id") or ""
+            iid = rec.get("_item_id") or ""
+            if not did:
+                return
+            dq = {"cid": cid, "lang": lang, "locale": lang}
+            if ccid:
+                dq["ccId"] = ccid
+            d_url = f"{base_api}/{did}?{urlencode(dq)}"
+            async with detail_sem:
+                d_st, d_data = await http.get_json(d_url, headers=hdrs, max_retries=1)
+            if d_st != 200 or not isinstance(d_data, dict):
+                return
+            if str(d_data.get("itemID") or "").strip() != iid:
+                return
+            desc = str(d_data.get("requisitionDescription") or "").strip()
+            if desc:
+                rec["content"] = clean_html(desc)[:25_000]
+
+        await asyncio.gather(*(_enrich(r) for r in extracted[:50]), return_exceptions=True)
+
+    for rec in extracted:
+        rec.pop("_detail_id", None)
+        rec.pop("_item_id", None)
+    return 200, extracted
+
+
+_ORACLE_PAGE_LIMIT = 200
+_ORACLE_RESULT_WINDOW = 10_000
+_ORACLE_EXPAND_FULL = "requisitionList.secondaryLocations"
+_ORACLE_EXPAND_PLAIN = "requisitionList"
+_ORACLE_EXPAND_REFUSED_RE = re.compile(r"parameter expand with value .* is not valid", re.IGNORECASE)
+_ORACLE_REFUSED_STATUSES = frozenset(range(400, 500)) - {403, 406, 408, 429}
+_ORACLE_WORKPLACE_MAP = {
+    "ORA_ON_SITE": "onsite", "ORA_ONSITE": "onsite",
+    "ORA_HYBRID": "hybrid", "ORA_REMOTE": "remote", "ORA_FULL_TIME_REMOTE": "remote",
+}
+_ORACLE_EMP_PATTERNS = (
+    ("intern", "INTERN"), ("co-op", "INTERN"), ("temporary", "TEMPORARY"), ("seasonal", "TEMPORARY"),
+    ("contractor", "CONTRACT"), ("contract", "CONTRACT"), ("fixed-term", "CONTRACT"), ("fixed term", "CONTRACT"),
+    ("part-time", "PART_TIME"), ("part time", "PART_TIME"), ("parttime", "PART_TIME"),
+    ("full-time", "FULL_TIME"), ("full time", "FULL_TIME"), ("fulltime", "FULL_TIME"),
+    ("regular", "FULL_TIME"), ("permanent", "FULL_TIME"),
+)
+
+
+def _oracle_normalize_target(slug_or_url: str) -> Tuple[str, str]:
+    clean = (slug_or_url or "").strip().rstrip("/")
+    m_site = re.search(r"site_number=([^&]+)", clean)
+    site = m_site.group(1) if m_site else "CX_1"
+    if clean.startswith(("http://", "https://")):
+        parsed = urlparse(clean)
+        if not parsed.netloc:
+            return "", site
+        m_path = re.search(r"/sites/([^/?#]+)", parsed.path)
+        if not m_site and m_path:
+            site = m_path.group(1)
+        return f"{parsed.scheme}://{parsed.netloc}", site
+    if "/" in clean:
+        host, _, s = clean.partition("/")
+        return f"https://{host}", s or site
+    return "", site
+
+
+def _oracle_is_suspended(status: int, body: str, headers: Dict[str, str]) -> bool:
+    if status != 503:
+        return False
+    marker = headers.get("x-oracle-rats-data", "")
+    return "suspension" in marker.casefold() or "Subscription Suspension Outage" in (body or "")
 
 
 async def extract_oracle_cloud(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
     """Extract jobs from Oracle Cloud HCM (recruitingCEJobRequisitions) or Taleo fallback."""
-    if "taleo.net" in slug_or_url.lower():
+    if "taleo.net" in (slug_or_url or "").lower():
         return await extract_taleo(http, slug_or_url, full_content)
-    clean = slug_or_url.strip().rstrip("/")
-    if clean.startswith("http"):
-        m = re.match(r"https?://([^/]+)/hcmUI/CandidateExperience/(?:[a-z-]+/)?sites/([^/?#]+)", clean, re.I)
-        if not m:
-            return 0, []
-        host, site = m.group(1), m.group(2)
-    elif "/" in clean:
-        host, _, site = clean.partition("/")
-    else:
+    base, site = _oracle_normalize_target(slug_or_url)
+    if not base.startswith(("http://", "https://")):
         return 0, []
 
-    extracted: List[Dict[str, Any]] = []
-    offset = 0
-    total = 0
-    last_status = 200
-    while offset <= 2000:
-        url = (
-            f"https://{host}/hcmRestApi/resources/latest/recruitingCEJobRequisitions"
-            f"?onlyData=true&expand=requisitionList.secondaryLocations,requisitionList.workLocation"
-            f"&finder=findReqs;siteNumber={site},limit=100,offset={offset},sortBy=POSTING_DATES_DESC"
-        )
-        status, text = await http.fetch_text(url, accept="application/json")
-        last_status = status
-        if status != 200 or not text:
-            break
+    host = (urlparse(base).hostname or "").lower()
+    company_slug = f"{host}/{site}"
+    company_name = host.split(".")[0].replace("-", " ").title() if host else site
+    api = f"{base}/hcmRestApi/resources/latest/recruitingCEJobRequisitions"
+    hdrs = {"Accept": "application/json"}
+    expand_val = _ORACLE_EXPAND_FULL
+    now_iso = datetime.now(timezone.utc).isoformat()
+    deadline = time.monotonic() + 12.0
+    jobs: Dict[str, Dict[str, Any]] = {}
+    first_status = 0
+
+    async def _fetch_page(offset: int, facets: Tuple[str, ...] = ()) -> Tuple[int, Optional[Dict[str, Any]]]:
+        nonlocal expand_val
+        finder = ",".join((f"findReqs;siteNumber={site}", f"limit={_ORACLE_PAGE_LIMIT}", f"offset={offset}", *facets))
+        params = {"onlyData": "true", "finder": finder, "expand": expand_val}
+        st, body, rh = await http.request_raw("GET", f"{api}?{urlencode(params)}", headers=hdrs, follow_redirects=True)
+        if _oracle_is_suspended(st, body, rh):
+            return 503, None
+        if st in _ORACLE_REFUSED_STATUSES and expand_val == _ORACLE_EXPAND_FULL:
+            if _ORACLE_EXPAND_REFUSED_RE.search(body or ""):
+                expand_val = _ORACLE_EXPAND_PLAIN
+            params["expand"] = _ORACLE_EXPAND_PLAIN
+            st, body, rh = await http.request_raw("GET", f"{api}?{urlencode(params)}", headers=hdrs, follow_redirects=True)
+            if _oracle_is_suspended(st, body, rh):
+                return 503, None
+        if st != 200 or not body:
+            return st, None
         try:
-            data = json.loads(text)
-        except Exception:
-            break
-        items = data.get("items") or []
-        if not items:
-            break
-        page = items[0]
-        total = int(page.get("TotalJobsCount") or total or 0)
-        batch = page.get("requisitionList") or []
-        if not batch:
-            break
-        for p in batch:
-            jid = str(p.get("Id") or "")
-            title = (p.get("Title") or "").strip()
-            if not jid or not title:
+            data = json.loads(body)
+            return 200, data if isinstance(data, dict) else None
+        except ValueError:
+            return 0, None
+
+    def _absorb(reqs: List[Dict[str, Any]]) -> None:
+        for p in reqs:
+            if not isinstance(p, dict):
                 continue
-            loc = (p.get("PrimaryLocation") or "").strip()
-            posted_iso = parse_to_iso(p.get("PostedDate"))
-            raw_ts = str(p.get("PostedDate") or "")
-            extracted.append({
-                "job_id": f"oracle:{host}/{site}:{jid}",
+            jid = str(p.get("Id") or p.get("RequisitionNumber") or "").strip()
+            title = str(p.get("Title") or "").strip()
+            if not jid or not title or jid in jobs:
+                continue
+            primary_loc = str(p.get("PrimaryLocation") or "").strip()
+            parts = [primary_loc] if primary_loc else []
+            known = {primary_loc.casefold()} if primary_loc else set()
+            for sl in (p.get("secondaryLocations") or []):
+                if isinstance(sl, dict):
+                    nm = str(sl.get("Name") or "").strip()
+                    if nm and nm.casefold() not in known:
+                        known.add(nm.casefold())
+                        parts.append(nm)
+            loc_str = "; ".join(parts)
+            primary_cc = str(p.get("PrimaryLocationCountry") or "").strip().upper()
+            wp_code = str(p.get("WorkplaceTypeCode") or "").strip().upper()
+            work_mode = _ORACLE_WORKPLACE_MAP.get(wp_code, "")
+            dept = ""
+            for dk in ("Department", "Organization", "BusinessUnit"):
+                dv = str(p.get(dk) or "").strip()
+                if dv:
+                    dept = dv
+                    break
+            emp_type = ""
+            for ek in ("WorkerType", "JobType", "ContractType", "JobSchedule"):
+                ev = str(p.get(ek) or "").strip()
+                if ev:
+                    ev_low = ev.lower()
+                    for needle, mapped in _ORACLE_EMP_PATTERNS:
+                        if needle in ev_low:
+                            emp_type = mapped
+                            break
+                    if not emp_type:
+                        emp_type = ev
+                    if emp_type in ("FULL_TIME", "PART_TIME", "CONTRACT", "INTERN", "TEMPORARY"):
+                        break
+            raw_date = str(p.get("PostedDate") or p.get("CreatedOn") or "").strip()
+            posted_iso = parse_to_iso(raw_date)
+            short_desc = str(p.get("ShortDescriptionStr") or "").strip()
+            jobs[jid] = {
+                "job_id": f"oracle:{company_slug}:{jid}",
                 "platform": "oracle",
-                "company_slug": f"{host}/{site}",
+                "company_name": company_name,
+                "company_slug": company_slug,
                 "title": title,
-                "location": loc,
-                "apply_url": f"https://{host}/hcmUI/CandidateExperience/en/sites/{site}/job/{jid}",
-                "department": p.get("JobFamily") or "",
-                "office": loc,
-                "employment_type": "",
+                "location": loc_str,
+                "is_us": 1 if _is_us_job(loc_str, extra_text=title, country_code=primary_cc) else 0,
+                "apply_url": str(p.get("ExternalURL") or f"{base}/hcmUI/CandidateExperience/en/sites/{site}/job/{jid}"),
+                "department": dept,
+                "office": "Remote" if work_mode == "remote" else primary_loc,
+                "employment_type": emp_type,
+                "work_mode": work_mode,
                 "posted_at": posted_iso,
                 "updated_at": posted_iso,
-                "raw_timestamp": raw_ts,
-                "content": p.get("ShortDescriptionStr") or "",
+                "raw_timestamp": raw_date,
+                "content": clean_html(short_desc)[:25_000] if short_desc else "",
+                "extracted_at": now_iso,
                 "date_source": "oracle_hcm_api",
-            })
-        offset += len(batch)
-        if total and offset >= total:
-            break
-    return last_status, extracted
+                "_oracle_id": jid,
+            }
+
+    async def _collect(facets: Tuple[str, ...] = ()) -> None:
+        nonlocal first_status
+        st, data = await _fetch_page(0, facets=facets)
+        if not facets:
+            first_status = st
+        if st != 200 or not isinstance(data, dict):
+            return
+        items = data.get("items") or []
+        if not items or not isinstance(items[0], dict):
+            return
+        item0 = items[0]
+        batch = item0.get("requisitionList") if isinstance(item0.get("requisitionList"), list) else []
+        total = item0.get("TotalJobsCount")
+        _absorb(batch)
+        if not isinstance(total, int) or total <= len(batch):
+            return
+        if total > _ORACLE_RESULT_WINDOW and not facets:
+            for part in ("30", "31"):
+                if time.monotonic() >= deadline:
+                    break
+                await _collect((f"selectedPostingDatesFacet={part}",))
+            return
+        page_size = max(len(batch), 1)
+        offset = page_size
+        while offset < min(total, _ORACLE_RESULT_WINDOW) and time.monotonic() < deadline:
+            p_st, p_data = await _fetch_page(offset, facets=facets)
+            if p_st != 200 or not isinstance(p_data, dict):
+                break
+            p_items = p_data.get("items") or []
+            p_batch = p_items[0].get("requisitionList") if p_items and isinstance(p_items[0], dict) and isinstance(p_items[0].get("requisitionList"), list) else []
+            if not p_batch:
+                break
+            _absorb(p_batch)
+            offset += len(p_batch)
+
+    await _collect()
+    if first_status != 200 and not jobs:
+        return first_status, []
+
+    extracted = list(jobs.values())
+    if full_content and extracted and time.monotonic() < deadline:
+        detail_api = f"{base}/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails"
+        detail_sem = asyncio.Semaphore(8)
+
+        async def _enrich(rec: Dict[str, Any]) -> None:
+            if time.monotonic() >= deadline:
+                return
+            oid = rec.get("_oracle_id") or ""
+            if not oid:
+                return
+            d_url = f"{detail_api}?{urlencode({'finder': f'ById;Id={oid}', 'onlyData': 'true'})}"
+            async with detail_sem:
+                d_st, d_data = await http.get_json(d_url, headers=hdrs, max_retries=1)
+            if d_st != 200 or not isinstance(d_data, dict):
+                return
+            d_items = d_data.get("items")
+            if not isinstance(d_items, list) or not d_items or not isinstance(d_items[0], dict):
+                return
+            detail = d_items[0]
+            parts = []
+            for sk in ("ExternalDescriptionStr", "ExternalResponsibilitiesStr", "ExternalQualificationsStr"):
+                sv = detail.get(sk)
+                if isinstance(sv, str):
+                    cleaned = clean_html(sv)
+                    if cleaned:
+                        parts.append(cleaned)
+            if not parts and not rec.get("content"):
+                for sk in ("CorporateDescriptionStr", "OrganizationDescriptionStr"):
+                    sv = detail.get(sk)
+                    if isinstance(sv, str):
+                        cleaned = clean_html(sv)
+                        if cleaned:
+                            parts.append(cleaned)
+            if parts:
+                rec["content"] = "\n\n".join(dict.fromkeys(parts))[:25_000]
+
+        await asyncio.gather(*(_enrich(r) for r in extracted[:50]), return_exceptions=True)
+
+    for rec in extracted:
+        rec.pop("_oracle_id", None)
+    return 200, extracted
+
+
+def _ef_domain_from_host(host: str) -> str:
+    h = host.lower().strip(".")
+    if h.endswith(".eightfold.ai"):
+        sub = h.split(".", 1)[0]
+        return f"{sub}.com"
+    parts = h.split(".")
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return h
+
+
+def _ef_work_mode(item: Dict[str, Any]) -> str:
+    for k in ("workLocationOption", "work_location_option", "locationFlexibility", "location_flexibility"):
+        v = str(item.get(k) or "").strip().lower()
+        if not v:
+            continue
+        if "hybrid" in v:
+            return "hybrid"
+        if "remote" in v or "telecommute" in v:
+            return "remote"
+        if "onsite" in v or "on-site" in v or "office" in v:
+            return "onsite"
+    return ""
 
 
 async def extract_eightfold(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    """Extract jobs from Eightfold AI (/api/apply/v2/jobs)."""
-    host = urlparse(slug_or_url).netloc if slug_or_url.startswith("http") else slug_or_url.strip().rstrip("/")
+    """Extract jobs from Eightfold AI (/api/pcsx/search primary, /api/apply/v2/jobs SmartApply fallback)."""
+    raw = (slug_or_url or "").strip().rstrip("/")
+    host = urlparse(raw).netloc if raw.startswith(("http://", "https://")) else raw
     if not host:
         return 0, []
-    extracted: List[Dict[str, Any]] = []
-    start = 0
-    last_status = 200
-    domain_param = host.split(".")[0]
-    while start < 1000:
-        url = f"https://{host}/api/apply/v2/jobs?domain={domain_param}&start={start}&num=50&sort_by=newest"
-        status, text = await http.fetch_text(url, accept="application/json")
-        last_status = status
-        if status != 200 or not text:
-            break
+    base_url = f"https://{host}"
+    domain_param = _ef_domain_from_host(host)
+    company_name = domain_param.split(".", 1)[0].replace("-", " ").title()
+    hdrs = {"Accept": "application/json, text/plain, */*"}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    deadline = time.monotonic() + 12.0
+    max_pages = 50
+    page_size = 10
+
+    use_smartapply = False
+    first_st, first_body, _ = await http.request_raw(
+        "GET",
+        f"{base_url}/api/pcsx/search?{urlencode({'domain': domain_param, 'query': '', 'location': '', 'start': 0, 'sort_by': 'timestamp'})}",
+        headers=hdrs,
+    )
+    if first_st == 404 and "Group ID not found" in (first_body or ""):
+        return 404, []
+    first_payload: Dict[str, Any] = {}
+    if first_st == 403:
+        use_smartapply = True
+    elif first_st == 200 and first_body:
         try:
-            data = json.loads(text)
-        except Exception:
-            break
-        positions = data.get("positions") or []
-        if not positions:
-            break
+            parsed = json.loads(first_body)
+            if isinstance(parsed, dict):
+                first_payload = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
+        except ValueError:
+            use_smartapply = True
+    elif first_st != 200:
+        return first_st, []
+
+    if use_smartapply:
+        sa_st, sa_body, _ = await http.request_raw(
+            "GET",
+            f"{base_url}/api/apply/v2/jobs?{urlencode({'domain': domain_param, 'query': '', 'location': '', 'start': 0, 'sort_by': 'timestamp'})}",
+            headers=hdrs,
+        )
+        if sa_st != 200 or not sa_body:
+            return sa_st, []
+        try:
+            sa_parsed = json.loads(sa_body)
+            first_payload = sa_parsed if isinstance(sa_parsed, dict) else {}
+        except ValueError:
+            return 0, []
+
+    seen_ids = set()
+    extracted: List[Dict[str, Any]] = []
+
+    def _absorb(positions: List[Dict[str, Any]]) -> None:
         for p in positions:
-            jid = str(p.get("id") or "")
-            title = (p.get("name") or "").strip()
-            if not jid or not title:
+            if not isinstance(p, dict):
                 continue
-            loc = ", ".join(p.get("locations") or []) if isinstance(p.get("locations"), list) else str(p.get("location") or "")
-            posted_iso = parse_to_iso(p.get("t_create") or p.get("posted_ts"))
-            raw_ts = str(p.get("t_create") or p.get("posted_ts") or "")
+            pos_id = str(p.get("id") or "").strip()
+            jid = str(p.get("displayJobId") or p.get("display_job_id") or pos_id or p.get("atsJobId") or p.get("ats_job_id") or "").strip()
+            title = str(p.get("name") or p.get("posting_name") or p.get("title") or "").strip()
+            if not jid or not title or jid in seen_ids:
+                continue
+            seen_ids.add(jid)
+            locs_raw = p.get("locations")
+            if isinstance(locs_raw, list):
+                loc = "; ".join(str(x).strip() for x in locs_raw if x and str(x).strip())
+            else:
+                loc = str(p.get("location") or "").strip()
+            raw_ts = p.get("postedTs") or p.get("creationTs") or p.get("t_create") or p.get("t_update") or p.get("posted_ts") or ""
+            posted_iso = parse_to_iso(raw_ts)
+            canonical = str(p.get("canonicalPositionUrl") or p.get("canonical_position_url") or p.get("positionUrl") or p.get("position_url") or "").strip()
+            if canonical.startswith("/"):
+                apply_url = f"{base_url}{canonical}"
+            elif canonical:
+                apply_url = canonical
+            else:
+                apply_url = f"{base_url}/careers/job/{pos_id or jid}"
+            dept_raw = p.get("department")
+            if isinstance(dept_raw, dict):
+                dept = str(dept_raw.get("name") or dept_raw.get("label") or "").strip()
+            elif isinstance(dept_raw, list):
+                dept = ", ".join(str(x).strip() for x in dept_raw if x)
+            else:
+                dept = str(dept_raw or "").strip()
+            work_mode = _ef_work_mode(p)
+            desc = str(p.get("job_description") or p.get("jobDescription") or "").strip()
             extracted.append({
                 "job_id": f"eightfold:{host}:{jid}",
                 "platform": "eightfold",
+                "company_name": company_name,
                 "company_slug": host,
                 "title": title,
                 "location": loc,
-                "apply_url": p.get("canonicalPositionUrl") or f"https://{host}/careers/job/{jid}",
-                "department": p.get("department") or "",
-                "office": loc,
-                "employment_type": p.get("type") or "",
+                "is_us": 1 if _is_us_job(loc, extra_text=title) else 0,
+                "apply_url": apply_url,
+                "department": dept,
+                "office": "Remote" if work_mode == "remote" else loc,
+                "employment_type": str(p.get("employmentType") or p.get("type") or "").strip(),
+                "work_mode": work_mode,
                 "posted_at": posted_iso,
                 "updated_at": posted_iso,
-                "raw_timestamp": raw_ts,
-                "content": p.get("job_description") or "",
+                "raw_timestamp": str(raw_ts),
+                "content": clean_html(desc)[:25_000] if desc else "",
+                "extracted_at": now_iso,
                 "date_source": "eightfold_api",
+                "_pos_id": pos_id,
             })
-        start += len(positions)
-        if len(positions) < 50:
-            break
-    return last_status, extracted
+
+    first_positions = first_payload.get("positions") or []
+    _absorb(first_positions)
+    total = int(first_payload.get("count") or 0)
+    endpoint = "/api/apply/v2/jobs" if use_smartapply else "/api/pcsx/search"
+    step = len(first_positions) if first_positions else page_size
+    if total > len(first_positions) and step > 0:
+        offsets = list(range(step, min(total, max_pages * step), step))
+        sem = asyncio.Semaphore(8)
+
+        async def _get_page(start_off: int) -> List[Dict[str, Any]]:
+            if time.monotonic() >= deadline:
+                return []
+            q = {"domain": domain_param, "query": "", "location": "", "start": start_off, "sort_by": "timestamp"}
+            async with sem:
+                st, data = await http.get_json(f"{base_url}{endpoint}?{urlencode(q)}", headers=hdrs, max_retries=1)
+            if st != 200 or not isinstance(data, dict):
+                return []
+            inner = data if use_smartapply else (data.get("data") if isinstance(data.get("data"), dict) else data)
+            return inner.get("positions") or []
+
+        for page_pos in await asyncio.gather(*(_get_page(o) for o in offsets), return_exceptions=True):
+            if isinstance(page_pos, list):
+                _absorb(page_pos)
+
+    if full_content and not use_smartapply and extracted and time.monotonic() < deadline:
+        detail_sem = asyncio.Semaphore(8)
+        blocked = False
+
+        async def _enrich(rec: Dict[str, Any]) -> None:
+            nonlocal blocked
+            if blocked or rec.get("content") or time.monotonic() >= deadline:
+                return
+            pid = rec.get("_pos_id") or ""
+            if not pid:
+                return
+            d_url = f"{base_url}/api/pcsx/position_details?{urlencode({'position_id': pid, 'domain': domain_param, 'hl': 'en'})}"
+            async with detail_sem:
+                if blocked:
+                    return
+                d_st, d_body, _ = await http.request_raw("GET", d_url, headers={"Accept": "application/json"})
+            if d_st in (403, 405):
+                blocked = True
+                return
+            if d_st != 200 or not d_body:
+                return
+            try:
+                d_json = json.loads(d_body)
+                desc_html = (d_json.get("data") or {}).get("jobDescription") if isinstance(d_json, dict) else ""
+                if isinstance(desc_html, str) and desc_html.strip():
+                    rec["content"] = clean_html(desc_html)[:25_000]
+            except ValueError:
+                pass
+
+        await asyncio.gather(*(_enrich(r) for r in extracted[:50]), return_exceptions=True)
+
+    for rec in extracted:
+        rec.pop("_pos_id", None)
+    return 200, extracted
+
+
+_PHENOM_PAGE_SIZE = 100
+_PHENOM_RESULT_WINDOW = 9_900
+_PHENOM_MAX_REFUSALS = 5
+_PHENOM_CSRF_RE = re.compile(r'"csrfToken"\s*:\s*"([^"]+)"')
+_PHENOM_SITE_PATH_RE = re.compile(r"^/([a-z]{2,6})/([a-z]{2})(?:/|$)")
+_PHENOM_BASE_URL_RE = re.compile(r'"baseUrl"\s*:\s*"(https?://[^"]+)"')
+_PHENOM_PARTITION_FIELDS = ("category", "state", "country", "city")
+_PHENOM_UA = "Mozilla/5.0 (compatible; ats-scrapers/1.0)"
+_PHENOM_EMP_PATTERNS = (
+    ("intern", "INTERN"), ("trainee", "INTERN"), ("co-op", "INTERN"),
+    ("contract", "CONTRACT"), ("contractor", "CONTRACT"), ("freelance", "CONTRACT"),
+    ("fixed-term", "CONTRACT"), ("fixed term", "CONTRACT"),
+    ("temporary", "TEMPORARY"), ("seasonal", "TEMPORARY"), ("casual", "TEMPORARY"),
+    ("part time", "PART_TIME"), ("part-time", "PART_TIME"), ("parttime", "PART_TIME"),
+    ("full time", "FULL_TIME"), ("full-time", "FULL_TIME"), ("fulltime", "FULL_TIME"),
+    ("regular", "FULL_TIME"), ("permanent", "FULL_TIME"),
+)
+
+
+def _phenom_extract_jobs(payload: Any) -> List[Dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return []
+    rs = payload.get("refineSearch")
+    if isinstance(rs, dict):
+        data = rs.get("data")
+        if isinstance(data, dict) and isinstance(data.get("jobs"), list):
+            return data["jobs"]
+        if isinstance(rs.get("jobs"), list):
+            return rs["jobs"]
+        if isinstance(rs.get("hits"), list):
+            return rs["hits"]
+    if isinstance(payload.get("jobs"), list):
+        return payload["jobs"]
+    return []
+
+
+def _phenom_extract_total(payload: Any) -> Optional[int]:
+    if not isinstance(payload, dict):
+        return None
+    rs = payload.get("refineSearch")
+    if not isinstance(rs, dict):
+        return None
+    for path in (("totalHits",), ("data", "totalHits"), ("hitsCount",)):
+        val: Any = rs
+        for k in path:
+            val = val.get(k) if isinstance(val, dict) else None
+            if val is None:
+                break
+        if isinstance(val, int):
+            return val
+    return None
+
+
+def _phenom_partition(payload: Dict[str, Any], selected: Dict[str, List[str]], total: int) -> Optional[Tuple[str, List[str]]]:
+    rs = payload.get("refineSearch")
+    data = rs.get("data") if isinstance(rs, dict) else None
+    aggs = data.get("aggregations") if isinstance(data, dict) else None
+    counts: Dict[str, Dict[str, Any]] = {}
+    for agg in aggs if isinstance(aggs, list) else []:
+        if isinstance(agg, dict) and isinstance(agg.get("value"), dict):
+            counts[str(agg.get("field"))] = agg["value"]
+    for field in _PHENOM_PARTITION_FIELDS:
+        vals = counts.get(field) or {}
+        if field in selected or len(vals) < 2:
+            continue
+        if sum(n for n in vals.values() if isinstance(n, int)) >= total:
+            return field, list(vals)
+    return None
 
 
 async def extract_phenom(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    """Extract jobs from Phenom People career sites via phApp.ddo or JSON-LD."""
-    url = slug_or_url if slug_or_url.startswith("http") else f"https://{slug_or_url}/global/en/search-results"
-    host = urlparse(url).netloc
-    status, text = await http.fetch_text(url)
-    if status != 200 or not text:
-        return status, []
-    extracted: List[Dict[str, Any]] = []
-    for jld in extract_jsonld_job_postings(text):
-        title = (jld.get("title") or "").strip()
-        if not title:
+    """Extract jobs from Phenom People career sites via CSRF-seeded POST /widgets refineSearch, with JSON-LD fallback."""
+    raw = (slug_or_url or "").strip().rstrip("/")
+    if not raw:
+        return 0, []
+    url = raw if raw.startswith(("http://", "https://")) else f"https://{raw}/global/en/search-results"
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return 0, []
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+    m_path = _PHENOM_SITE_PATH_RE.match(parsed.path or "")
+    country = m_path.group(1) if m_path else "us"
+    lang = m_path.group(2) if m_path else "en"
+    locale = f"{lang}_{country}"
+    search_url = f"{base_url}/{country}/{lang}/search-results"
+    company_name = host.split(".")[0].replace("-", " ").title()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    deadline = time.monotonic() + 12.0
+
+    seed_hdrs = {"User-Agent": _PHENOM_UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9"}
+    st, html_text, _, cookies = await http.get_with_cookies(search_url, headers=seed_hdrs)
+    if (st != 200 or not html_text) and not m_path:
+        country, lang, locale = "global", "en", "en_global"
+        search_url = f"{base_url}/{country}/{lang}/search-results"
+        st, html_text, _, cookies = await http.get_with_cookies(search_url, headers=seed_hdrs)
+    if st != 200 or not html_text:
+        return st, []
+
+    # Check if site announces a canonical /{country}/{lang} path
+    site_path = f"/{country}/{lang}"
+    for cand in _PHENOM_BASE_URL_RE.findall(html_text):
+        cp = urlparse(cand)
+        cm = _PHENOM_SITE_PATH_RE.match(cp.path or "")
+        if (cp.hostname or "").lower() == host and cm:
+            country, lang = cm.group(1), cm.group(2)
+            locale = f"{lang}_{country}"
+            site_path = f"/{country}/{lang}"
+            break
+
+    csrf = next((v for k, v in cookies.items() if "csrf" in k.lower()), "")
+    if not csrf:
+        cm = _PHENOM_CSRF_RE.search(html_text)
+        csrf = cm.group(1) if cm else ""
+
+    widget_hdrs = {
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+        "Origin": base_url,
+        "Referer": search_url,
+        "User-Agent": _PHENOM_UA,
+    }
+    if csrf:
+        widget_hdrs["x-csrf-token"] = csrf
+    if cookies:
+        widget_hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+
+    jobs: Dict[str, Dict[str, Any]] = {}
+    teasers: Dict[str, str] = {}
+    sem = asyncio.Semaphore(6)
+
+    def _absorb(items: List[Dict[str, Any]]) -> None:
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            jid = str(it.get("jobId") or it.get("id") or "").strip()
+            title = str(it.get("title") or it.get("jobTitle") or "").strip()
+            if not jid or not title or jid in jobs:
+                continue
+            j_url = it.get("jobUrl") or it.get("url")
+            if isinstance(j_url, str) and j_url.strip():
+                j_url = j_url.strip()
+                if not j_url.startswith(("http://", "https://")):
+                    j_url = f"{base_url}{j_url if j_url.startswith('/') else '/' + j_url}"
+            else:
+                j_url = f"{base_url}{site_path}/job/{jid}"
+            parts = [str(it.get(k) or "").strip() for k in ("city", "state", "country") if str(it.get(k) or "").strip()]
+            loc = ", ".join(parts) if parts else str(it.get("location") or it.get("cityState") or it.get("cityStateCountry") or "").strip()
+            work_mode = ""
+            for src in (it.get("remoteType"), it.get("jobType"), it.get("locationType")):
+                if isinstance(src, str) and src.strip():
+                    ns = src.strip().lower()
+                    if "hybrid" in ns:
+                        work_mode = "hybrid"
+                        break
+                    if "remote" in ns or "wfh" in ns or "work from home" in ns:
+                        work_mode = "remote"
+                        break
+                    if ns in ("onsite", "on-site", "in-office", "in office", "office"):
+                        work_mode = "onsite"
+            raw_emp = str(it.get("jobType") or "").strip()
+            emp_type = ""
+            if raw_emp:
+                ne = raw_emp.lower()
+                for needle, mapped in _PHENOM_EMP_PATTERNS:
+                    if needle in ne:
+                        emp_type = mapped
+                        break
+                if not emp_type:
+                    emp_type = raw_emp
+            desc = clean_html(str(it.get("description") or "")) if it.get("description") else ""
+            if not desc and it.get("descriptionTeaser"):
+                teasers[jid] = clean_html(str(it["descriptionTeaser"]))[:25_000]
+            raw_ts = str(it.get("postedDate") or it.get("dateCreated") or it.get("createdAt") or "").strip()
+            posted_iso = parse_to_iso(raw_ts)
+            jobs[jid] = {
+                "job_id": f"phenom:{host}:{jid}",
+                "platform": "phenom",
+                "company_name": company_name,
+                "company_slug": host,
+                "title": title,
+                "location": loc,
+                "is_us": 1 if _is_us_job(loc, extra_text=title) else 0,
+                "apply_url": j_url,
+                "department": str(it.get("department") or it.get("category") or "").strip(),
+                "office": "Remote" if work_mode == "remote" else loc,
+                "employment_type": emp_type,
+                "work_mode": work_mode,
+                "posted_at": posted_iso,
+                "updated_at": posted_iso,
+                "raw_timestamp": raw_ts,
+                "content": desc[:25_000] if desc else "",
+                "extracted_at": now_iso,
+                "date_source": "phenom_widgets",
+                "_phenom_id": jid,
+            }
+
+    async def _search(start: int, selected: Dict[str, List[str]]) -> Optional[Dict[str, Any]]:
+        if time.monotonic() >= deadline:
+            return None
+        payload = {
+            "lang": locale, "deviceType": "desktop", "country": country,
+            "pageName": "search-results", "ddoKey": "refineSearch",
+            "sortBy": "", "subsearch": "", "from": start,
+            "jobs": True, "counts": True,
+            "all_fields": ["category", "jobFamilies", "country", "state", "city", "experienceLevel"],
+            "size": _PHENOM_PAGE_SIZE, "clearAll": False, "jdsource": "facets",
+            "isSliderEnable": False, "pageId": "page20", "siteType": "external",
+            "keywords": "", "global": True, "selected_fields": selected, "locationData": {},
+        }
+        async with sem:
+            w_st, w_data = await http.post_json(f"{base_url}/widgets", payload, headers=widget_hdrs, max_retries=1)
+        return w_data if w_st == 200 and isinstance(w_data, dict) else None
+
+    async def _collect(selected: Dict[str, List[str]], depth: int = 0) -> None:
+        first = await _search(0, selected)
+        if not first:
+            return
+        first_jobs = _phenom_extract_jobs(first)
+        _absorb(first_jobs)
+        total = _phenom_extract_total(first)
+        if not total or total <= len(first_jobs):
+            return
+        if total > _PHENOM_RESULT_WINDOW and depth < 2:
+            split = _phenom_partition(first, selected, total)
+            if split is not None:
+                field, values = split
+                await asyncio.gather(*(_collect({**selected, field: [v]}, depth + 1) for v in values[:25]), return_exceptions=True)
+                return
+        offsets = list(range(len(first_jobs), min(total, _PHENOM_RESULT_WINDOW, 2000), _PHENOM_PAGE_SIZE))
+        for p in await asyncio.gather(*(_search(o, selected) for o in offsets), return_exceptions=True):
+            if isinstance(p, dict):
+                _absorb(_phenom_extract_jobs(p))
+
+    await _collect({})
+
+    # Fallback to JSON-LD embedded in search-results HTML if /widgets returned nothing
+    if not jobs:
+        for jld in extract_jsonld_job_postings(html_text):
+            title = str(jld.get("title") or "").strip()
+            if not title:
+                continue
+            loc = ""
+            jl = jld.get("jobLocation")
+            if isinstance(jl, dict):
+                addr = jl.get("address") or {}
+                loc = ", ".join(str(addr.get(k) or "") for k in ("addressLocality", "addressRegion", "addressCountry") if addr.get(k))
+            raw_ts = str(jld.get("datePosted") or "")
+            posted_iso = parse_to_iso(raw_ts)
+            job_url = str(jld.get("url") or url)
+            jid = str(hash(job_url) & 0xffffffff)
+            jobs[jid] = {
+                "job_id": f"phenom:{host}:{jid}",
+                "platform": "phenom",
+                "company_name": company_name,
+                "company_slug": host,
+                "title": title,
+                "location": loc,
+                "is_us": 1 if _is_us_job(loc, extra_text=title) else 0,
+                "apply_url": job_url,
+                "department": "",
+                "office": loc,
+                "employment_type": str(jld.get("employmentType") or ""),
+                "work_mode": "",
+                "posted_at": posted_iso,
+                "updated_at": posted_iso,
+                "raw_timestamp": raw_ts,
+                "content": clean_html(str(jld.get("description") or ""))[:25_000],
+                "extracted_at": now_iso,
+                "date_source": "phenom_jsonld",
+                "_phenom_id": "",
+            }
+        return 200, list(jobs.values())
+
+    extracted = list(jobs.values())
+    if full_content and extracted and time.monotonic() < deadline:
+        detail_sem = asyncio.Semaphore(8)
+        refusals = 0
+
+        async def _enrich(rec: Dict[str, Any]) -> None:
+            nonlocal refusals
+            if rec.get("content"):
+                return
+            jid = rec.get("_phenom_id") or ""
+            if jid and refusals < _PHENOM_MAX_REFUSALS and time.monotonic() < deadline:
+                d_payload = {
+                    "lang": locale, "deviceType": "desktop", "country": country,
+                    "pageName": "job", "ddoKey": "jobDetail", "jobId": jid,
+                }
+                d_hdrs = {**widget_hdrs, "Referer": rec.get("apply_url") or search_url}
+                async with detail_sem:
+                    if refusals < _PHENOM_MAX_REFUSALS:
+                        d_st, d_data = await http.post_json(f"{base_url}/widgets", d_payload, headers=d_hdrs, max_retries=0)
+                    else:
+                        d_st, d_data = 0, None
+                desc = ""
+                if d_st == 200 and isinstance(d_data, dict):
+                    jd = d_data.get("jobDetail")
+                    posting = ((jd.get("data") or {}).get("job")) if isinstance(jd, dict) else None
+                    if isinstance(posting, dict) and str(posting.get("jobId") or "") == jid:
+                        desc = clean_html(str(posting.get("description") or ""))[:25_000]
+                if desc:
+                    refusals = 0
+                    rec["content"] = desc
+                    return
+                if jid:
+                    refusals += 1
+            if teasers.get(jid):
+                rec["content"] = teasers[jid]
+
+        await asyncio.gather(*(_enrich(r) for r in extracted[:50]), return_exceptions=True)
+
+    for rec in extracted:
+        if not rec.get("content") and teasers.get(rec.get("_phenom_id") or ""):
+            rec["content"] = teasers[rec["_phenom_id"]]
+        rec.pop("_phenom_id", None)
+    return 200, extracted
+
+
+_CSOD_PAGE_SIZE = 25
+_CSOD_MAX_PAGES = 40
+_CSOD_TOKEN_RE = re.compile(r'csod\.context\.token\s*=\s*[\'"]([^\'"]+)[\'"]')
+_CSOD_TOKEN_FALLBACK_RE = re.compile(r'"token"\s*:\s*"([^"]+)"')
+_CSOD_API_HOST_RE = re.compile(r'(https?://[a-z0-9-]+\.api\.csod\.com)')
+_CSOD_UNAVAILABLE_RE = re.compile(r'id="upgrade_title"')
+_CSOD_CULTURE_ID_RE = re.compile(r'"cultureID"\s*:\s*"?(\d{1,5})"?')
+_CSOD_CULTURE_NAME_RE = re.compile(r'"cultureName"\s*:\s*"([A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3})"')
+_CSOD_NUMERIC_DATE_RE = re.compile(r"^\D*(\d{1,4})\D+(\d{1,2})\D+(\d{1,4})\D*$")
+_CSOD_MONTH_FIRST = frozenset({"en-us", "ca-es"})
+_CSOD_PLACEHOLDER_JDS = frozenset({
+    "please upload the job description", "please upload a job description",
+    "please add the job description", "no description available",
+    "to be confirmed", "tbc", "used for itt applications", "n/a", "tba", "see job description",
+})
+
+
+def _csod_title_unfilled(item: Dict[str, Any]) -> bool:
+    t = item.get("displayJobTitle")
+    if not isinstance(t, str):
+        return True
+    t = t.strip()
+    return not t or t.casefold() == "null" or t.startswith(("<", "&lt;"))
+
+
+def _csod_iso_dates(items: List[Dict[str, Any]], culture_name: str) -> List[Dict[str, Any]]:
+    matches = [
+        _CSOD_NUMERIC_DATE_RE.match(v) if isinstance(v := it.get("postingEffectiveDate"), str) else None
+        for it in items
+    ]
+    yr_last = [(int(m.group(1)), int(m.group(2))) for m in matches if m is not None and len(m.group(3)) == 4]
+    day_seen = any(a > 12 for a, _ in yr_last)
+    mon_seen = any(b > 12 for _, b in yr_last)
+    day_first = day_seen if day_seen != mon_seen else (culture_name.casefold() not in _CSOD_MONTH_FIRST)
+    max_yr = datetime.now(timezone.utc).year + 1
+    out: List[Dict[str, Any]] = []
+    for it, m in zip(items, matches):
+        if m is None:
+            out.append(it)
             continue
-        loc = ""
-        jl = jld.get("jobLocation")
-        if isinstance(jl, dict):
-            addr = jl.get("address") or {}
-            loc = ", ".join(str(addr.get(k) or "") for k in ("addressLocality", "addressRegion", "addressCountry") if addr.get(k))
-        posted_iso = parse_to_iso(jld.get("datePosted"))
-        raw_ts = str(jld.get("datePosted") or "")
-        job_url = jld.get("url") or url
+        a, b, c = m.groups()
+        if len(a) == 4:
+            yr, mo, dy = int(a), int(b), int(c)
+        elif len(c) == 4:
+            yr = int(c)
+            dy, mo = (int(a), int(b)) if day_first else (int(b), int(a))
+        else:
+            out.append({**it, "postingEffectiveDate": ""})
+            continue
+        iso = ""
+        if 1990 <= yr <= max_yr:
+            try:
+                iso = f"{yr:04d}-{mo:02d}-{dy:02d}T00:00:00+00:00" if (1 <= mo <= 12 and 1 <= dy <= 31) else ""
+                datetime(yr, mo, dy, tzinfo=timezone.utc)
+            except ValueError:
+                iso = ""
+        out.append({**it, "postingEffectiveDate": iso})
+    return out
+
+
+async def extract_cornerstone(http: AsyncHTTPClient, slug_or_url: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    """Extract jobs from Cornerstone OnDemand via csod.context.token JWT + POST /rec-job-search/external/jobs."""
+    raw = (slug_or_url or "").strip()
+    if not raw:
+        return 0, []
+    site_id = 1
+    if raw.startswith(("http://", "https://")):
+        career_url = raw
+        m_c = re.search(r"[?&]c=([^&#]+)", raw)
+        slug = m_c.group(1) if m_c else ((urlparse(raw).hostname or "").split(".")[0] or raw)
+        m_sid = re.search(r"/careersite/(\d+)/", raw)
+        if m_sid:
+            site_id = int(m_sid.group(1))
+    else:
+        slug = raw.strip("/")
+        career_url = f"https://{slug}.csod.com/ux/ats/careersite/{site_id}/home?c={slug}"
+
+    career_origin = f"https://{urlparse(career_url).hostname}"
+    st, html_text, _ = await http.request_raw("GET", career_url, headers={"Accept": "text/html"})
+    if st != 200 or not html_text:
+        return st, []
+
+    m_tok = _CSOD_TOKEN_RE.search(html_text) or _CSOD_TOKEN_FALLBACK_RE.search(html_text)
+    if not m_tok:
+        if _CSOD_UNAVAILABLE_RE.search(html_text):
+            return 404, []
+        return 0, []
+    token = m_tok.group(1)
+    m_host = _CSOD_API_HOST_RE.search(html_text)
+    api_host = m_host.group(1) if m_host else "https://na.api.csod.com"
+    m_cid = _CSOD_CULTURE_ID_RE.search(html_text)
+    m_cname = _CSOD_CULTURE_NAME_RE.search(html_text)
+    culture = (int(m_cid.group(1)), m_cname.group(1)) if (m_cid and m_cname) else (1, "en-US")
+
+    api_hdrs = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Origin": career_origin,
+        "Referer": career_origin + "/",
+    }
+    search_url = f"{api_host}/rec-job-search/external/jobs"
+    sem = asyncio.Semaphore(4)
+    deadline = time.monotonic() + 12.0
+
+    async def _search_page(cult: Tuple[int, str], page: int) -> Tuple[int, Optional[Dict[str, Any]]]:
+        if time.monotonic() >= deadline:
+            return 0, None
+        body = {
+            "careerSiteId": site_id, "careerSitePageId": site_id,
+            "pageNumber": page, "pageSize": _CSOD_PAGE_SIZE,
+            "cultureId": cult[0], "cultureName": cult[1],
+        }
+        async with sem:
+            return await http.post_json(search_url, body, headers=api_hdrs, max_retries=1)
+
+    async def _list_culture(cult: Tuple[int, str]) -> Tuple[int, List[Dict[str, Any]]]:
+        p_st, first = await _search_page(cult, 1)
+        if p_st != 200 or not isinstance(first, dict):
+            return p_st, []
+        data = first.get("data") if isinstance(first.get("data"), dict) else {}
+        total = int(data.get("totalCount") or 0)
+        items = list(data.get("requisitions") or [])
+        if total > len(items):
+            last_page = min(_CSOD_MAX_PAGES, (total + _CSOD_PAGE_SIZE - 1) // _CSOD_PAGE_SIZE)
+            results = await asyncio.gather(*(_search_page(cult, p) for p in range(2, last_page + 1)), return_exceptions=True)
+            for res in results:
+                if isinstance(res, tuple) and res[0] == 200 and isinstance(res[1], dict):
+                    items.extend(((res[1].get("data") or {}).get("requisitions")) or [])
+        return 200, _csod_iso_dates([x for x in items if isinstance(x, dict)], cult[1])
+
+    list_st, items = await _list_culture(culture)
+    if list_st != 200:
+        return list_st, []
+
+    if culture != (1, "en-US") and any(_csod_title_unfilled(it) for it in items):
+        en_st, en_items = await _list_culture((1, "en-US"))
+        if en_st == 200 and en_items:
+            en_by_id = {str(it.get("requisitionId")): it for it in en_items if not _csod_title_unfilled(it)}
+            items = [
+                en_by_id.get(str(it.get("requisitionId")), it) if _csod_title_unfilled(it) else it
+                for it in items
+            ]
+
+    company_name = slug.replace("-", " ").title()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    seen_ids = set()
+    extracted: List[Dict[str, Any]] = []
+
+    for it in items:
+        rid = str(it.get("requisitionId") or "").strip()
+        if not rid or rid in seen_ids:
+            continue
+        seen_ids.add(rid)
+        title = str(it.get("displayJobTitle") or "").strip() or "Untitled"
+        locs_raw = it.get("locations")
+        loc_parts: List[str] = []
+        if isinstance(locs_raw, list):
+            for lv in locs_raw:
+                if isinstance(lv, str) and lv.strip():
+                    loc_parts.append(lv.strip())
+                elif isinstance(lv, dict):
+                    seg = [str(lv.get(k) or "").strip() for k in ("city", "state", "country") if str(lv.get(k) or "").strip()]
+                    if seg:
+                        loc_parts.append(", ".join(seg))
+                    elif str(lv.get("name") or lv.get("displayName") or "").strip():
+                        loc_parts.append(str(lv.get("name") or lv.get("displayName")).strip())
+        loc_str = "; ".join(dict.fromkeys(loc_parts))
+        raw_desc = str(it.get("externalDescription") or "").strip()
+        desc = clean_html(raw_desc)[:25_000] if raw_desc else ""
+        if desc and desc.lower() in _CSOD_PLACEHOLDER_JDS:
+            desc = ""
+        raw_dt = str(it.get("postingEffectiveDate") or "").strip()
+        posted_iso = parse_to_iso(raw_dt)
+        dept = str(it.get("department") or it.get("category") or "").strip()
+        emp = str(it.get("schedule") or it.get("jobType") or "").strip()
         extracted.append({
-            "job_id": f"phenom:{host}:{hash(job_url) & 0xffffffff}",
-            "platform": "phenom",
-            "company_slug": host,
+            "job_id": f"cornerstone:{slug}:{rid}",
+            "platform": "cornerstone",
+            "company_name": company_name,
+            "company_slug": slug,
             "title": title,
-            "location": loc,
-            "apply_url": job_url,
-            "department": "",
-            "office": loc,
-            "employment_type": str(jld.get("employmentType") or ""),
+            "location": loc_str,
+            "is_us": 1 if _is_us_job(loc_str, extra_text=title) else 0,
+            "apply_url": f"{career_origin}/ux/ats/careersite/{site_id}/home/requisition/{rid}?c={slug}",
+            "department": dept,
+            "office": loc_str,
+            "employment_type": emp,
             "posted_at": posted_iso,
             "updated_at": posted_iso,
-            "raw_timestamp": raw_ts,
-            "content": jld.get("description") or "",
-            "date_source": "phenom_jsonld",
+            "raw_timestamp": raw_dt,
+            "content": desc,
+            "extracted_at": now_iso,
+            "date_source": "cornerstone_api",
         })
-    return status, extracted
+
+    return 200, extracted
 
 
 PLATFORM_HANDLERS = {
     # Tier 1 & 2 Modern ATS
     "adp": extract_adp,
+    "cornerstone": extract_cornerstone,
     "greenhouse": extract_greenhouse,
     "lever": extract_lever,
     "ashby": extract_ashby,
@@ -3952,19 +6397,18 @@ async def fetch_jd_content_on_demand(
                         return html.unescape(c), meta
 
         if "lever.co" in url:
-            m = re.search(r"lever\.co/([^/]+)/([a-f0-9-]+)", url)
+            m = re.search(r"(eu\.)?lever\.co/([^/]+)/([a-f0-9-]+)", url, re.I)
             if m:
-                api = f"https://api.lever.co/v0/postings/{m.group(1)}/{m.group(2)}"
+                api_host = "api.eu.lever.co" if m.group(1) else "api.lever.co"
+                api = f"https://{api_host}/v0/postings/{m.group(2)}/{m.group(3)}"
                 st, data = await http.get_json(api)
                 if st == 200 and isinstance(data, dict):
                     ts = parse_to_iso(data.get("createdAt") or "")
                     if ts:
                         meta["posted_at"] = ts
-                    desc = data.get("descriptionPlain") or data.get("description", "")
-                    for lst in data.get("lists", []):
-                        desc += "\n" + (lst.get("text", "") or "") + "\n" + (lst.get("content", "") or "")
+                    desc = _lever_assemble_description(data)
                     if len(desc) > 50:
-                        return html.unescape(desc), meta
+                        return desc, meta
 
         if "smartrecruiters.com" in url:
             m = re.search(r"smartrecruiters\.com/([^/]+)/(\d+)", url)
@@ -3972,25 +6416,97 @@ async def fetch_jd_content_on_demand(
                 api = f"https://api.smartrecruiters.com/v1/companies/{m.group(1)}/postings/{m.group(2)}"
                 st, data = await http.get_json(api)
                 if st == 200 and isinstance(data, dict):
+                    if data.get("active") is False:
+                        return "", meta
                     ts = parse_to_iso(data.get("releasedDate") or "")
                     if ts:
                         meta["posted_at"] = ts
-                    sec = data.get("jobAd", {}).get("sections", {})
-                    desc = (sec.get("jobDescription", {}).get("text", "") or "") + "\n" + (sec.get("qualifications", {}).get("text", "") or "")
-                    if len(desc) > 50:
-                        return html.unescape(desc), meta
+                    fn = data.get("function")
+                    if isinstance(fn, dict) and fn.get("label"):
+                        meta["department"] = str(fn["label"])
+                    loc_d = data.get("location") if isinstance(data.get("location"), dict) else {}
+                    if loc_d.get("remote"):
+                        meta["work_mode"] = "remote"
+                    elif loc_d.get("hybrid"):
+                        meta["work_mode"] = "hybrid"
+                    sec = (data.get("jobAd") or {}).get("sections") or {}
+                    if isinstance(sec, dict):
+                        parts = [
+                            str((sec.get(k) or {}).get("text") or "").strip()
+                            for k in ("jobDescription", "qualifications", "additionalInformation", "companyDescription")
+                            if isinstance(sec.get(k), dict)
+                        ]
+                        desc = "\n\n".join(p for p in parts if p)
+                        if len(desc) > 50:
+                            return html.unescape(desc), meta
 
-        if "workforcenow.adp.com" in url:
+        if "workforcenow.adp.com" in url or "workforcenow.cloud.adp.com" in url:
+            p_adp = urlparse(url)
+            adp_origin = f"{p_adp.scheme}://{p_adp.netloc}"
             m_cid = re.search(r"cid=([^&]+)", url)
             m_jid = re.search(r"jobId=([^&]+)", url)
+            m_ccid = re.search(r"ccId=([^&]+)", url)
             if m_cid and m_jid:
-                api = f"https://workforcenow.adp.com/mascsr/default/careercenter/public/events/staffing/v1/job-requisitions/{m_jid.group(1)}?cid={m_cid.group(1)}&lang=en_US"
+                cc_q = f"&ccId={m_ccid.group(1)}" if m_ccid else ""
+                api = f"{adp_origin}/mascsr/default/careercenter/public/events/staffing/v1/job-requisitions/{m_jid.group(1)}?cid={m_cid.group(1)}&lang=en_US{cc_q}"
                 st, data = await http.get_json(api)
                 if st == 200 and isinstance(data, dict):
                     ts = parse_to_iso(data.get("postDate") or data.get("postedDate") or "")
                     if ts:
                         meta["posted_at"] = ts
                     desc = data.get("requisitionDescription") or ""
+                    if len(desc) > 50:
+                        return html.unescape(desc), meta
+
+        if "paycomonline.net/" in url:
+            m_pc = re.search(r"(https?://[^/]+/v4/ats/web\.php/portal/([^/?#]+))(?:/jobs/(\d+))?", url, re.I)
+            pc_jid = m_pc.group(3) if m_pc and m_pc.group(3) else ""
+            if not pc_jid:
+                m_q = re.search(r"[?&](?:jobId|clientjobid|id)=(\d+)", url, re.I)
+                pc_jid = m_q.group(1) if m_q else ""
+            if m_pc and pc_jid:
+                portal_url = f"{m_pc.group(1)}/career-page"
+                p_st, p_html, _ = await http.request_raw("GET", portal_url, headers={"Accept": "text/html"})
+                if p_st == 200 and p_html:
+                    sess = _paycom_extract_session(p_html, portal_url)
+                    if sess:
+                        svc, pc_hdrs, _ = sess
+                        d_st, d_data = await http.get_json(f"{svc}/api/ats/job-postings/{pc_jid}", headers=pc_hdrs, max_retries=1)
+                        if d_st == 200 and isinstance(d_data, dict):
+                            tmp: Dict[str, Any] = {"title": "", "location": ""}
+                            _paycom_apply_detail(tmp, d_data)
+                            for mk in ("posted_at", "location", "salary", "department", "employment_type", "work_mode", "salary_min", "salary_max", "salary_currency", "salary_period"):
+                                if tmp.get(mk):
+                                    meta[mk] = tmp[mk]
+                            if len(str(tmp.get("content") or "")) > 50:
+                                return str(tmp["content"]), meta
+
+        if "oraclecloud.com/" in url:
+            m_oc = re.search(r"(https?://[^/]+)/hcmUI/CandidateExperience/(?:[a-z-]+/)?sites/[^/]+/job/([^/?#]+)", url, re.I)
+            if m_oc:
+                d_url = f"{m_oc.group(1)}/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails?{urlencode({'finder': f'ById;Id={m_oc.group(2)}', 'onlyData': 'true'})}"
+                st, data = await http.get_json(d_url, headers={"Accept": "application/json"}, max_retries=1)
+                if st == 200 and isinstance(data, dict):
+                    items = data.get("items") or []
+                    if items and isinstance(items[0], dict):
+                        det = items[0]
+                        parts = [clean_html(str(det.get(k) or "")) for k in ("ExternalDescriptionStr", "ExternalResponsibilitiesStr", "ExternalQualificationsStr")]
+                        parts = [p for p in parts if p]
+                        if not parts:
+                            parts = [clean_html(str(det.get(k) or "")) for k in ("CorporateDescriptionStr", "OrganizationDescriptionStr") if det.get(k)]
+                            parts = [p for p in parts if p]
+                        desc = "\n\n".join(dict.fromkeys(parts))
+                        if len(desc) > 50:
+                            return desc, meta
+
+        if platform == "eightfold" or ".eightfold.ai/" in url:
+            m_ef = re.search(r"(https?://([^/]+))/careers/job/([^/?#]+)", url, re.I)
+            if m_ef:
+                ef_domain = _ef_domain_from_host(m_ef.group(2))
+                d_url = f"{m_ef.group(1)}/api/pcsx/position_details?{urlencode({'position_id': m_ef.group(3), 'domain': ef_domain, 'hl': 'en'})}"
+                st, data = await http.get_json(d_url, headers={"Accept": "application/json"}, max_retries=1)
+                if st == 200 and isinstance(data, dict):
+                    desc = str((data.get("data") or {}).get("jobDescription") or "")
                     if len(desc) > 50:
                         return html.unescape(desc), meta
 
@@ -4031,10 +6547,15 @@ async def fetch_jd_content_on_demand(
                         meta["employment_type"] = str(info["timeType"])
                     if info.get("remoteType"):
                         meta["work_mode"] = str(info["remoteType"])
-                    if info.get("startDate") or info.get("postedOn"):
-                        ts = parse_to_iso(info.get("startDate") or info.get("postedOn") or "")
+                    raw_sd = info.get("startDate")
+                    raw_pd = raw_sd or info.get("postedOn") or ""
+                    if raw_pd:
+                        ts = parse_to_iso(raw_pd)
                         if ts:
                             meta["posted_at"] = ts
+                            meta["raw_timestamp"] = str(raw_pd)
+                            if raw_sd:
+                                meta["date_source"] = "ats_api"
                     if info.get("location"):
                         meta["location"] = str(info["location"])
                     desc = info.get("jobDescription") or ""
@@ -4071,6 +6592,16 @@ async def fetch_jd_content_on_demand(
                     desc = "\n".join(str(data.get(k) or "") for k in ("description", "requirements", "benefits"))
                     if len(desc) > 50:
                         return html.unescape(desc), meta
+                # Markdown fallback for Workable postings whose API omits body
+                md_url = f"https://apply.workable.com/{try_slug}/jobs/view/{wk_code}.md"
+                md_st, md_txt = await http.get_text(md_url, headers={"Accept": "text/markdown"}, max_retries=0)
+                if md_st == 200 and md_txt:
+                    md_clean = md_txt.strip()
+                    m_hd = re.search(r"^## Description[ \t]*$", md_clean, re.MULTILINE)
+                    if m_hd:
+                        md_clean = re.split(r"^## Apply[ \t]*\n\s*\[.*?\]\(https://apply\.workable\.com/", md_clean[m_hd.end():], maxsplit=1, flags=re.MULTILINE)[0].strip()
+                    if len(md_clean) > 50:
+                        return md_clean[:25_000], meta
 
         if "ats.rippling.com/" in url:
             m_rp = re.search(r"ats\.rippling\.com/([^/]+)/jobs/([^/?#]+)", url)
@@ -4083,9 +6614,22 @@ async def fetch_jd_content_on_demand(
                             meta["work_mode"] = str(data["workplaceType"])
                         emp = data.get("employmentType")
                         if isinstance(emp, dict):
-                            emp = emp.get("label") or emp.get("name") or ""
+                            emp = emp.get("label") or emp.get("name") or emp.get("id") or ""
                         if emp:
-                            meta["employment_type"] = str(emp)
+                            emp_s = str(emp).strip()
+                            meta["employment_type"] = _RIPPLING_EMP_MAP.get(emp_s.upper(), emp_s)
+                        pay_rd = data.get("payRangeDetails")
+                        if isinstance(pay_rd, list) and pay_rd and isinstance(pay_rd[0], dict):
+                            pr0 = pay_rd[0]
+                            lo = pr0.get("minValue") or pr0.get("min")
+                            hi = pr0.get("maxValue") or pr0.get("max")
+                            if lo is not None or hi is not None:
+                                meta["salary_min"] = lo
+                                meta["salary_max"] = hi
+                                meta["salary_currency"] = str(pr0.get("currency") or "USD").upper()
+                                per = _norm_unit(pr0.get("frequency") or pr0.get("interval"))
+                                if per:
+                                    meta["salary_period"] = per
                         ts = parse_to_iso(data.get("createdOn") or data.get("createdAt") or data.get("updatedAt") or "")
                         if ts:
                             meta["posted_at"] = ts
@@ -4219,6 +6763,58 @@ async def fetch_jd_content_on_demand(
                 except Exception:
                     pass
 
+        if "jobs.dayforcehcm.com/" in fetch_url or platform == "dayforce":
+            m_df_nd = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html_text, re.S)
+            if m_df_nd and "disabledsite" not in html_text.lower():
+                try:
+                    nd = json.loads(m_df_nd.group(1))
+                    pp = (nd.get("props") or {}).get("pageProps") or {}
+                    posting = pp.get("jobPosting") or pp.get("posting") or {}
+                    if isinstance(posting, dict):
+                        p_status = posting.get("postingStatus")
+                        if p_status in (2, 4, 5, 6):
+                            return "", meta
+                        exp_raw = posting.get("postingExpiryTimestampUTC")
+                        if exp_raw:
+                            exp_iso = parse_to_iso(exp_raw)
+                            if exp_iso:
+                                try:
+                                    if datetime.fromisoformat(exp_iso.replace("Z", "+00:00")) < datetime.now(timezone.utc):
+                                        return "", meta
+                                except ValueError:
+                                    pass
+                        df_parts = [
+                            str(posting.get(k) or "").strip()
+                            for k in ("jobDescriptionHeader", "jobDescription", "jobDescriptionFooter")
+                            if str(posting.get(k) or "").strip()
+                        ]
+                        if df_parts:
+                            return html.unescape("\n\n".join(df_parts))[:25_000], meta
+                except Exception:
+                    pass
+
+        if platform == "phenom" or "phApp.ddo" in html_text:
+            m_ddo = re.search(r"phApp\.ddo\s*=\s*", html_text)
+            if m_ddo:
+                try:
+                    ddo, _ = json.JSONDecoder().raw_decode(html_text, m_ddo.end())
+                    if isinstance(ddo, dict):
+                        jd_blk = ddo.get("jobDetail")
+                        p_job = ((jd_blk.get("data") or {}).get("job")) if isinstance(jd_blk, dict) else None
+                        if isinstance(p_job, dict):
+                            p_status = str(p_job.get("postingStatus") or "").strip().lower()
+                            if p_status in ("closed", "expired", "filled"):
+                                return "", meta
+                            if p_job.get("postedDate"):
+                                ts = parse_to_iso(p_job["postedDate"])
+                                if ts:
+                                    meta["posted_at"] = ts
+                            desc = str(p_job.get("description") or p_job.get("descriptionTeaser") or "").strip()
+                            if len(desc) > 50:
+                                return html.unescape(desc)[:25_000], meta
+                except Exception:
+                    pass
+
         for m in re.finditer(r"<script[^>]*>(.*?)</script>", html_text, re.DOTALL | re.IGNORECASE):
             s_body = m.group(1).strip()
             if "JobPosting" in s_body and ("@context" in s_body or "schema.org" in s_body):
@@ -4241,6 +6837,10 @@ async def fetch_jd_content_on_demand(
                             if data.get("employmentType"):
                                 emp_v = data["employmentType"]
                                 meta["employment_type"] = str(emp_v[0] if isinstance(emp_v, list) and emp_v else emp_v)
+                            jlt = data.get("jobLocationType")
+                            jlt_list = jlt if isinstance(jlt, list) else ([jlt] if jlt else [])
+                            if any(isinstance(x, str) and x.strip().upper() == "TELECOMMUTE" for x in jlt_list):
+                                meta["work_mode"] = "remote"
                             jloc = data.get("jobLocation")
                             cands = jloc if isinstance(jloc, list) else [jloc]
                             for c in cands:
@@ -4274,6 +6874,23 @@ async def fetch_jd_content_on_demand(
             soup = BeautifulSoup(html_text[:160000], "html.parser")
             for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
                 tag.decompose()
+            if "paylocity.com/" in fetch_url or platform == "paylocity":
+                pl_sections = []
+                for hdr in soup.select(".job-preview-details .job-listing-header"):
+                    lbl_t = hdr.get_text(" ", strip=True)
+                    nxt = hdr.find_next_sibling("div")
+                    if lbl_t and nxt is not None and nxt.get_text(" ", strip=True):
+                        pl_sections.append(f"{lbl_t}\n{nxt.get_text(separator=chr(10), strip=True)}")
+                if pl_sections:
+                    pl_body = "\n\n".join(pl_sections)
+                    if len(pl_body) > 50:
+                        return pl_body[:25_000], meta
+            if "applytojob.com/" in fetch_url or platform == "jazzhr":
+                jz_div = soup.find("div", class_="job_description")
+                if jz_div is not None:
+                    jz_body = jz_div.get_text(separator="\n", strip=True)
+                    if len(jz_body) > 50:
+                        return jz_body[:25_000], meta
             if "tbe.taleo.net" in fetch_url:
                 box = soup.select_one(".well.oracletaleocwsv2-job-description")
                 if box is not None and not meta.get("location"):
@@ -4774,8 +7391,14 @@ def load_companies(input_path: str, default_platform: str) -> List[Tuple[str, st
                 board_url = (row.get("board_url") or "").strip()
                 if ats == "workday" and board_url:
                     slug = board_url
-                if ats in ("adp", "ukg", "dayforce", "icims", "successfactors", "sapsuccessfactor", "sapsuccessfactors", "taleo", "oracletaleo") and board_url:
+                if ats in ("adp", "ukg", "dayforce", "icims", "successfactors", "sapsuccessfactor", "sapsuccessfactors", "taleo", "oracletaleo", "cornerstone", "oracle", "oraclecloud", "eightfold", "phenom") and board_url:
                     slug = board_url
+                elif ats == "lever" and board_url and "eu.lever.co" in board_url.lower():
+                    slug = board_url
+                elif ats == "recruitee" and board_url:
+                    r_host = (urlparse(board_url).hostname or "").lower()
+                    if r_host and not r_host.endswith(".recruitee.com"):
+                        slug = board_url
                 if slug:
                     pairs.append((ats, slug))
     else:
@@ -4931,7 +7554,8 @@ async def run_extractor(
                     detail_sem = asyncio.Semaphore(sem_size)
                     async def _fill_jd(job_item: Dict[str, Any], req_timeout: float = 12.0):
                         has_desc = len(str(job_item.get("content") or job_item.get("description") or "")) >= 50
-                        if not has_desc or not job_item.get("posted_at"):
+                        needs_exact_date = (not job_item.get("posted_at")) or job_item.get("date_source") == "workday_relative"
+                        if not has_desc or needs_exact_date:
                             async with detail_sem:
                                 try:
                                     jd_txt, extra_meta = await asyncio.wait_for(
@@ -4946,14 +7570,16 @@ async def run_extractor(
                                     jd_txt, extra_meta = "", {}
                             if jd_txt and not has_desc:
                                 job_item["content"] = clean_html(jd_txt)
-                            if extra_meta.get("posted_at") and not job_item.get("posted_at"):
+                            if extra_meta.get("posted_at") and needs_exact_date:
                                 job_item["posted_at"] = extra_meta["posted_at"]
-                                job_item["date_source"] = "json_ld"
+                                if extra_meta.get("raw_timestamp"):
+                                    job_item["raw_timestamp"] = extra_meta["raw_timestamp"]
+                                job_item["date_source"] = extra_meta.get("date_source") or "json_ld"
                             for mk in ("education", "employment_type", "work_mode", "department", "location", "salary"):
                                 if extra_meta.get(mk) and not job_item.get(mk):
                                     job_item[mk] = extra_meta[mk]
                                     if mk == "location":
-                                        job_item["is_us"] = 1 if is_us_location(extra_meta[mk], extra_text=job_item.get("title") or "") else 0
+                                        job_item["is_us"] = 1 if _is_us_job(extra_meta[mk], extra_text=job_item.get("title") or "") else 0
                             if extra_meta.get("salary_min") and not job_item.get("salary_min"):
                                 job_item["salary_min"] = extra_meta["salary_min"]
                                 job_item["salary_max"] = extra_meta["salary_max"]

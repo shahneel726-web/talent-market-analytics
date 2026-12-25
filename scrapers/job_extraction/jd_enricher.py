@@ -189,8 +189,12 @@ def parse_date(value: Any) -> str | None:
 # ─────────────────────────────────────────────────────────────────────────────
 # 5. WORK MODE DETECTOR
 # ─────────────────────────────────────────────────────────────────────────────
-_RE_REMOTE  = re.compile(r"\b(remote|fully\s+remote|work\s+from\s+home|wfh|distributed|anywhere|virtual)\b",re.I)
-_RE_HYBRID  = re.compile(r"\bhybrid\b",re.I)
+_RE_REMOTE  = re.compile(
+    r"\b(?:fully\s+remote|work\s+from\s+home|wfh|telecommut\w*|telework)\b"
+    r"|\bremote\b(?![- ]?(?:sensing|control|patient|monitoring|operations?|operator|pilot|access|support\s+center|site\s+manager|surgery|camera|work\s+(?:reimbursement|allowance|stipend|budget|policy|benefits?|equipment|credits?|expenses?)))",
+    re.I,
+)
+_RE_HYBRID  = re.compile(r"\bhybrid\b(?![- ]?(?:cloud|vehicles?|cars?|apps?|applications?|mobile|electric|energy|engines?|infrastructure|environments?|storage|networks?))",re.I)
 _RE_ONSITE  = re.compile(r"\b(on[\s\-]?site|in[\s\-]?office|in[\s\-]?person|on[\s\-]?location|office[\s\-]?based)\b",re.I)
 
 def detect_work_mode(raw: dict) -> str | None:
@@ -203,9 +207,15 @@ def detect_work_mode(raw: dict) -> str | None:
         if s == "hybrid": return "Hybrid"
         if s in ("onsite","on-site","on site","in office","in-office","in person","office","0","false","no"): return "Onsite"
     corpus = " ".join(str(raw.get(k) or "") for k in ("job_title","title","location","description"))
-    if _RE_HYBRID.search(corpus): return "Hybrid"
-    if _RE_REMOTE.search(corpus): return "Remote"
-    if _RE_ONSITE.search(corpus): return "Onsite"
+    has_hybrid = bool(_RE_HYBRID.search(corpus))
+    has_remote = bool(_RE_REMOTE.search(corpus))
+    has_onsite = bool(_RE_ONSITE.search(corpus))
+    if has_hybrid:
+        return None if has_remote else "Hybrid"
+    if has_remote and has_onsite:
+        return None
+    if has_remote: return "Remote"
+    if has_onsite: return "Onsite"
     return None
 
 
@@ -302,21 +312,110 @@ def extract_education(raw: dict) -> list[str]:
 _US_STATES = {"AL","AK","AZ","AR","CA","CO","CT","DE","FL","GA","HI","ID","IL","IN","IA","KS","KY","LA","ME","MD",
               "MA","MI","MN","MS","MO","MT","NE","NV","NH","NJ","NM","NY","NC","ND","OH","OK","OR","PA","RI","SC",
               "SD","TN","TX","UT","VT","VA","WA","WV","WI","WY","DC"}
+_US_STATE_NAMES = {
+    "alabama","alaska","arizona","arkansas","california","colorado","connecticut","delaware","florida","georgia",
+    "hawaii","idaho","illinois","indiana","iowa","kansas","kentucky","louisiana","maine","maryland","massachusetts",
+    "michigan","minnesota","mississippi","missouri","montana","nebraska","nevada","new hampshire","new jersey",
+    "new mexico","new york","north carolina","north dakota","ohio","oklahoma","oregon","pennsylvania",
+    "rhode island","south carolina","south dakota","tennessee","texas","utah","vermont","virginia","washington",
+    "west virginia","wisconsin","wyoming","district of columbia",
+}
+_ISO_ALPHA2 = {
+    "AD","AE","AF","AG","AI","AL","AM","AO","AQ","AR","AS","AT","AU","AW","AX","AZ","BA","BB","BD","BE","BF","BG",
+    "BH","BI","BJ","BL","BM","BN","BO","BQ","BR","BS","BT","BV","BW","BY","BZ","CA","CC","CD","CF","CG","CH","CI",
+    "CK","CL","CM","CN","CO","CR","CU","CV","CW","CX","CY","CZ","DE","DJ","DK","DM","DO","DZ","EC","EE","EG","EH",
+    "ER","ES","ET","FI","FJ","FK","FM","FO","FR","GA","GB","GD","GE","GF","GG","GH","GI","GL","GM","GN","GP","GQ",
+    "GR","GS","GT","GU","GW","GY","HK","HM","HN","HR","HT","HU","ID","IE","IL","IM","IN","IO","IQ","IR","IS","IT",
+    "JE","JM","JO","JP","KE","KG","KH","KI","KM","KN","KP","KR","KW","KY","KZ","LA","LB","LC","LI","LK","LR","LS",
+    "LT","LU","LV","LY","MA","MC","MD","ME","MF","MG","MH","MK","ML","MM","MN","MO","MP","MQ","MR","MS","MT","MU",
+    "MV","MW","MX","MY","MZ","NA","NC","NE","NF","NG","NI","NL","NO","NP","NR","NU","NZ","OM","PA","PE","PF","PG",
+    "PH","PK","PL","PM","PN","PR","PS","PT","PW","PY","QA","RE","RO","RS","RU","RW","SA","SB","SC","SD","SE","SG",
+    "SH","SI","SJ","SK","SL","SM","SN","SO","SR","SS","ST","SV","SX","SY","SZ","TC","TD","TF","TG","TH","TJ","TK",
+    "TL","TM","TN","TO","TR","TT","TV","TW","TZ","UA","UG","UM","US","UY","UZ","VA","VC","VE","VG","VI","VN","VU",
+    "WF","WS","YE","YT","ZA","ZM","ZW",
+}
+_ISO_CODE_ALIASES = {"UK": "GB", "EL": "GR"}
+_COUNTRY_NAMES_MAP = {
+    "united states": "US", "united states of america": "US", "usa": "US", "u.s.a.": "US", "u.s.": "US",
+    "united kingdom": "GB", "great britain": "GB", "britain": "GB", "england": "GB", "scotland": "GB", "wales": "GB",
+    "canada": "CA", "australia": "AU", "new zealand": "NZ", "india": "IN", "germany": "DE", "deutschland": "DE",
+    "france": "FR", "netherlands": "NL", "holland": "NL", "spain": "ES", "italy": "IT", "ireland": "IE",
+    "switzerland": "CH", "austria": "AT", "belgium": "BE", "sweden": "SE", "norway": "NO", "denmark": "DK",
+    "finland": "FI", "poland": "PL", "portugal": "PT", "czech republic": "CZ", "czechia": "CZ", "romania": "RO",
+    "hungary": "HU", "greece": "GR", "serbia": "RS", "ukraine": "UA", "turkey": "TR", "türkiye": "TR",
+    "israel": "IL", "united arab emirates": "AE", "uae": "AE", "saudi arabia": "SA", "south africa": "ZA",
+    "singapore": "SG", "hong kong": "HK", "japan": "JP", "south korea": "KR", "china": "CN", "taiwan": "TW",
+    "vietnam": "VN", "thailand": "TH", "malaysia": "MY", "indonesia": "ID", "philippines": "PH",
+    "brazil": "BR", "mexico": "MX", "argentina": "AR", "colombia": "CO", "chile": "CL", "peru": "PE",
+    "georgia": "GE", "puerto rico": "PR",
+}
+_KNOWN_FOREIGN_CITIES_BY_CODE = {
+    "berlin": "DE", "munich": "DE", "hamburg": "DE", "frankfurt": "DE", "stuttgart": "DE", "cologne": "DE",
+    "mumbai": "IN", "bangalore": "IN", "bengaluru": "IN", "delhi": "IN", "new delhi": "IN", "hyderabad": "IN",
+    "chennai": "IN", "pune": "IN", "noida": "IN", "gurugram": "IN", "gurgaon": "IN", "kolkata": "IN",
+    "tbilisi": "GE", "batumi": "GE", "jakarta": "ID", "dublin": "IE", "lima": "PE", "baku": "AZ", "tirana": "AL",
+}
+_LOC_MODE_WORDS = {"remote", "hybrid", "onsite", "on-site", "on site", "telecommute", "anywhere"}
+_LOC_ROLLUP_RE = re.compile(r"^\s*(?:\d+\s+(?:locations?|places|sites|offices)|(?:multiple|several|various)\s+locations?)\s*$", re.I)
+_TRAILING_US_STATE_RE = re.compile(r",\s*(" + "|".join(sorted(_US_STATES)) + r")\s*$")
 _COUNTRY_HINTS = [
-    ("US",re.compile(r"\b(usa?|united\s+states?|u\.s\.a?\.?|("+"|".join(_US_STATES)+r"))\b",re.I)),
-    ("GB",re.compile(r"\b(uk|united\s+kingdom|england|scotland|wales|london)\b",re.I)),
-    ("CA",re.compile(r"\b(canada|ontario|british\s+columbia|alberta|quebec)\b",re.I)),
-    ("AU",re.compile(r"\b(australia|sydney|melbourne|brisbane|perth)\b",re.I)),
-    ("IN",re.compile(r"\b(india|bangalore|bengaluru|mumbai|hyderabad|delhi|pune|chennai)\b",re.I)),
-    ("DE",re.compile(r"\b(germany|deutschland|berlin|munich|frankfurt|hamburg)\b",re.I)),
+    ("US",re.compile(r"\b(?:united\s+states(?:\s+of\s+america)?|u\.s\.a?\.?|usa)\b",re.I)),
+    ("GB",re.compile(r"\b(?:united\s+kingdom|england|scotland|wales|london)\b|\buk\b",re.I)),
+    ("CA",re.compile(r"\b(?:canada|ontario|british\s+columbia|alberta|quebec|toronto|vancouver|montr[eé]al)\b",re.I)),
+    ("AU",re.compile(r"\b(?:australia|sydney|melbourne|brisbane|perth)\b",re.I)),
+    ("IN",re.compile(r"\b(?:india|bangalore|bengaluru|mumbai|hyderabad|delhi|pune|chennai|noida|gurugram)\b",re.I)),
+    ("DE",re.compile(r"\b(?:germany|deutschland|berlin|munich|frankfurt|hamburg)\b",re.I)),
     ("SG",re.compile(r"\bsingapore\b",re.I)),
-    ("NL",re.compile(r"\b(netherlands|amsterdam|rotterdam|eindhoven)\b",re.I)),
+    ("NL",re.compile(r"\b(?:netherlands|holland|amsterdam|rotterdam|eindhoven)\b",re.I)),
+    ("BR",re.compile(r"\b(?:brazil|brasil|s[aã]o\s+paulo|rio\s+de\s+janeiro)\b",re.I)),
+    ("FR",re.compile(r"\b(?:france|paris|lyon|toulouse)\b",re.I)),
+    ("ES",re.compile(r"\b(?:spain|madrid|barcelona)\b",re.I)),
+    ("IT",re.compile(r"\b(?:italy|milan|milano|rome|roma)\b",re.I)),
+    ("IE",re.compile(r"\b(?:ireland|dublin)\b",re.I)),
 ]
 
 def infer_country(location: str|None) -> str|None:
     if not location: return None
-    for code,pat in _COUNTRY_HINTS:
-        if pat.search(location): return code
+    s = re.sub(r"\s+", " ", str(location)).strip()
+    if not s or s.lower() in _LOC_MODE_WORDS or _LOC_ROLLUP_RE.match(s):
+        return None
+    # Strip trailing mode suffixes ("London or Remote", "Berlin - Remote", "Austin, TX (Hybrid)")
+    cleaned = re.sub(r"\s*(?:\((?:remote|hybrid|on[- ]?site)\)|\s+or\s+(?:remote|hybrid|on[- ]?site)|\s*[-–—|/]\s*(?:remote|hybrid|on[- ]?site))\s*$", "", s, flags=re.I).strip(" ,;-–—|/")
+    if not cleaned or cleaned.lower() in _LOC_MODE_WORDS:
+        return None
+    parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+    if parts:
+        head_low = parts[0].lower()
+        tail = parts[-1]
+        tail_low = tail.lower()
+        tail_up = tail.upper()
+        # Handle "Georgia" ambiguity: "Tbilisi, Georgia" -> GE; "Savannah, Georgia" -> US
+        if tail_low == "georgia":
+            return "GE" if head_low in ("tbilisi", "batumi", "kutaisi") else "US"
+        if tail_low in _COUNTRY_NAMES_MAP:
+            return _COUNTRY_NAMES_MAP[tail_low]
+        # Disambiguate colliding 2-letter codes ("Berlin, DE" vs "Wilmington, DE", "Mumbai, IN" vs "Indianapolis, IN")
+        if len(parts) >= 2 and tail_up in _ISO_ALPHA2 and tail == tail_up and tail_up not in ("US",):
+            mapped = _ISO_CODE_ALIASES.get(tail_up, tail_up)
+            if _KNOWN_FOREIGN_CITIES_BY_CODE.get(head_low) == mapped:
+                return mapped
+            if tail_up in _US_STATES and len(parts) == 2:
+                # 2-part uppercase code not a known foreign city: prefer explicit non-US country if not US state
+                return "US"
+            return mapped
+        if len(parts) >= 2 and tail_low in _US_STATE_NAMES:
+            return "US"
+    # Case-sensitive trailing US state abbreviation (", TX", ", OR", ", GA")
+    m_st = _TRAILING_US_STATE_RE.search(cleaned)
+    if m_st:
+        head_low = parts[0].lower() if parts else ""
+        code = m_st.group(1)
+        if _KNOWN_FOREIGN_CITIES_BY_CODE.get(head_low) == code:
+            return code
+        return "US"
+    for code, pat in _COUNTRY_HINTS:
+        if pat.search(cleaned):
+            return code
     return None
 
 

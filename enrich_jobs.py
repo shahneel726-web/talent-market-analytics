@@ -28,8 +28,7 @@ CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
-from scrapers.job_extraction.engine import VERSION as EXTRACTION_VERSION, extract_job, format_salary
-from scrapers.job_extraction.jd_enricher import detect_work_mode
+from scrapers.job_extraction.engine import VERSION as EXTRACTION_VERSION, extract_job
 from scrapers.job_extraction.company_industry import lookup_company_industry
 from matching.jd_facts import extract_jd_facts
 
@@ -145,6 +144,40 @@ def _normalize_job_type(val: Any) -> str:
     if low in ("internship", "intern", "co_op"):
         return "internship"
     return str(val or "").strip()
+
+
+_ENGAGEMENT_LABELS = {
+    "permanent": "permanent",
+    "permanent employee": "permanent",
+    "permanent employment": "permanent",
+    "fixed term": "fixed_term",
+    "fixed term contract": "fixed_term",
+    "fixed term employment": "fixed_term",
+    "independent contractor": "independent_contractor",
+    "self employed": "independent_contractor",
+    "selfemployed": "independent_contractor",
+    "freelancer": "independent_contractor",
+    "freelance": "independent_contractor",
+    "temporary": "temporary",
+    "temporary employment": "temporary",
+    "apprentice": "apprenticeship",
+    "apprenticeship": "apprenticeship",
+    "intern": "internship",
+    "internship": "internship",
+}
+
+
+def _infer_engagement_type(val: Any) -> str:
+    if not isinstance(val, str):
+        return ""
+    label = " ".join(val.strip().lower().replace("_", " ").replace("-", " ").split())
+    for prefix in ("full time ", "part time "):
+        if label.startswith(prefix):
+            label = label[len(prefix):]
+    for suffix in (" full time", " part time"):
+        if label.endswith(suffix):
+            label = label[:-len(suffix)]
+    return _ENGAGEMENT_LABELS.get(label.strip(), "")
 
 
 def enrich_record(
@@ -264,15 +297,13 @@ def enrich_record(
     # 2. No second salary parser: when the engine finds no pay, there is none. The legacy
     # parse_salary() read headcounts, founding years, "ISO 9001" and "401k" as salaries.
 
-    # 3. Work mode fallback + canonical normalization
-    if _is_empty_field(out.get("work_mode")):
-        try:
-            wm = detect_work_mode(raw)
-            if wm:
-                out["work_mode"] = _normalize_work_mode(wm)
-        except Exception:
-            log.warning("work mode fallback failed for %s", raw.get("job_id") or raw.get("id"), exc_info=True)
+    # 3. No second work_mode parser: when engine.py returns conflict/not_stated,
+    #    do not override it with loose description keywords ("distributed", "anywhere", "virtual").
     out["work_mode"] = _normalize_work_mode(out.get("work_mode"))
+    raw_emp_label = raw.get("employment_type") or raw.get("job_type") or ""
+    engagement = _infer_engagement_type(raw_emp_label)
+    if engagement:
+        compact_ext["engagement_type"] = engagement
     out["employment_type"] = _normalize_job_type(out.get("employment_type"))
     out["salary_period"] = _normalize_period(out.get("salary_period"))
 
@@ -367,7 +398,7 @@ def print_board_quality_report(rows: List[Dict[str, Any]]) -> None:
     by_board: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         by_board[str(r.get("platform") or r.get("source_board") or "unknown").lower()].append(r)
-    print("\n=== Per-Board Extraction Quality Audit (jd-v10, Zero-Fabrication) ===")
+    print(f"\n=== Per-Board Extraction Quality Audit ({EXTRACTION_VERSION}, Zero-Fabrication) ===")
     print(f"{'board':16s} {'n':>6s} {'sal%':>5s} {'exp%':>5s} {'edu%':>5s} {'wm%':>5s} {'jt%':>5s} {'sk%':>5s} {'h1b%':>5s} {'ind%':>5s} {'rep%':>5s} {'bq%':>5s} {'clr%':>5s}")
     for board, items in sorted(by_board.items(), key=lambda kv: -len(kv[1])):
         n = len(items)
@@ -514,7 +545,7 @@ def enrich_sqlite_db(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Unified JD Enrichment Engine (jd-v10)")
+    parser = argparse.ArgumentParser(description=f"Unified JD Enrichment Engine ({EXTRACTION_VERSION})")
     parser.add_argument("--csv", help="Input CSV file to enrich")
     parser.add_argument("--output", help="Output enriched CSV path")
     parser.add_argument("--db", help="SQLite database to enrich in-place")

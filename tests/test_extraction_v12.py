@@ -71,3 +71,67 @@ class TestExtractionV12(unittest.TestCase):
                                ("Travel: 25.5%", "Travel: 25.5%"), ("Up to 100% travel", "Up to 100% travel")]:
             with self.subTest(text=text):
                 self.assertEqual(extract(text)["travel"], expected)
+
+    def test_infer_country_and_local_currency_precision(self):
+        from scrapers.job_extraction.jd_enricher import infer_country
+        from scrapers.job_extraction.engine import local_currency
+
+        cases = [
+            ("Berlin, DE", "DE", "EUR"),
+            ("Mumbai, IN", "IN", "INR"),
+            ("London or Remote", "GB", "GBP"),
+            ("Tbilisi, Georgia", "GE", None),
+            ("Savannah, Georgia", "US", "USD"),
+            ("Austin, TX", "US", "USD"),
+            ("New York, NY, USA", "US", "USD"),
+            ("Portland, OR", "US", "USD"),
+            ("Atlanta, GA", "US", "USD"),
+            ("São Paulo, Brazil", "BR", "BRL"),
+            ("Remote in Europe", None, None),
+            ("3 Locations", None, None),
+            ("Remote", None, None),
+        ]
+        for loc, exp_country, exp_curr in cases:
+            with self.subTest(loc=loc):
+                self.assertEqual(infer_country(loc), exp_country)
+                self.assertEqual(local_currency(loc), exp_curr)
+
+    def test_work_mode_no_loose_false_positives(self):
+        from scrapers.job_extraction.jd_enricher import detect_work_mode
+
+        for title, desc in [
+            ("Distributed Systems Engineer", "Build distributed databases and virtual machines."),
+            ("Remote Sensing Scientist", "Analyze satellite remote sensing imagery."),
+            ("Analyst", "We offer travel anywhere and remote work reimbursement."),
+            ("Analyst", "This is a remote role with mandatory in-office attendance."),
+        ]:
+            with self.subTest(title=title, desc=desc):
+                row = enrich_record({"title": title, "location": "Austin, TX", "description": desc})
+                self.assertEqual(row["work_mode"], "")
+                self.assertIsNone(detect_work_mode({"title": title, "location": "Austin, TX", "description": desc}))
+
+    def test_salary_tilde_brl_and_spelled_units(self):
+        r1 = extract("Salary: $100K ~ $120K per year")
+        self.assertEqual((r1["salary_min"], r1["salary_max"], r1["salary_currency"], r1["salary_period"]), (100000, 120000, "USD", "year"))
+        r2 = enrich_record({"title": "Analyst", "location": "São Paulo, Brazil", "description": "Salary: R$12,000 - R$15,000 per month"})
+        self.assertEqual((r2["salary_min"], r2["salary_max"], r2["salary_currency"], r2["salary_period"]), (12000, 15000, "BRL", "month"))
+        r3 = extract("Base salary: $120 thousand - $150 thousand per year")
+        self.assertEqual((r3["salary_min"], r3["salary_max"], r3["salary_period"]), (120000, 150000, "year"))
+        r4 = extract("Manage ~$5 million project budget annually")
+        self.assertIsNone(r4["salary_min"])
+        r5 = extract("Compensation: CA$120K - CA$150K per year")
+        self.assertEqual((r5["salary_min"], r5["salary_max"], r5["salary_currency"]), (120000, 150000, "CAD"))
+
+    def test_education_placeholders_and_engagement_json(self):
+        import json
+        from scrapers.job_extraction.engine import _extract_study_details
+
+        degs, _ = _extract_study_details(
+            "Great team.", ["equivalent experience", "gleichwertige erfahrung", "not required", "N/A"], "", ""
+        )
+        self.assertEqual(degs, [])
+
+        row = enrich_record({"title": "Analyst", "location": "London, UK", "employment_type": "Full-time Fixed Term", "description": "Analyze data."})
+        ext = json.loads(row["extraction_json"])
+        self.assertEqual(ext.get("engagement_type"), "fixed_term")
+        self.assertEqual(row["employment_type"], "full_time")
