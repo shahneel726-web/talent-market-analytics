@@ -31,6 +31,10 @@ on:
           - icims
           - taleo
           - oracle
+          - oraclecloud
+          - cornerstone
+          - eightfold
+          - phenom
           - paycom
           - paylocity
           - dayforce
@@ -71,6 +75,10 @@ on:
           - 'exports/us_recruitee_companies.csv'
           - 'exports/us_breezy_companies.csv'
           - 'exports/us_pinpoint_companies.csv'
+          - 'exports/us_cornerstone_companies.csv'
+          - 'exports/us_eightfold_companies.csv'
+          - 'exports/us_oracle_companies.csv'
+          - 'exports/us_phenom_companies.csv'
           - 'exports/us_join_companies.csv'
           - 'exports/us_personio_companies.csv'
           - 'exports/us_teamtailor_companies.csv'
@@ -189,7 +197,7 @@ on:
         default: false
 
   schedule:
-    - cron: '0 6,18 * * *' # 06:00 & 18:00 UTC (11:30 AM & 11:30 PM IST)
+    - cron: '0 */4 * * *' # Every 4 hours (00:00, 04:00, 08:00, 12:00, 16:00, 20:00 UTC)
 
 permissions:
   contents: write
@@ -269,7 +277,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install aiohttp requests pydantic
+          pip install aiohttp requests pydantic beautifulsoup4
 
       - name: Run Shard Extractor
         run: |
@@ -361,7 +369,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install aiohttp requests pydantic "psycopg[binary]"
+          pip install aiohttp requests pydantic beautifulsoup4 "psycopg[binary]"
 
       - name: Download All Shard Databases
         uses: actions/download-artifact@v4
@@ -403,7 +411,7 @@ jobs:
           import json, os, sqlite3, time
           import urllib.parse, urllib.request
           with sqlite3.connect("live_jobs.db") as db:
-              expected = db.execute("SELECT count(*) FROM live_jobs").fetchone()[0]
+              expected = db.execute("SELECT count(*) FROM live_jobs WHERE is_us = 1").fetchone()[0]
           run_id = os.environ["GITHUB_RUN_ID"] + ":" + os.environ["GITHUB_RUN_ATTEMPT"]
           query = urllib.parse.urlencode({"run_id": run_id, "expected": expected})
           url = "https://getworkin-api.onrender.com/health/jobs-publication?" + query

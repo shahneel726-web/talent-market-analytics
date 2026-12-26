@@ -565,10 +565,10 @@ def sync_sharded(db: str, source_project: str, batch_size: int) -> int:
         owners = {}
         incoming = [
             f"{source_project}:{text(row['platform']).lower() or 'direct'}:{text(row['job_id'])}"
-            for row in source.execute("SELECT platform, job_id FROM live_jobs ORDER BY job_id")
+            for row in source.execute("SELECT platform, job_id FROM live_jobs WHERE is_us = 1 ORDER BY job_id")
         ]
         if not incoming:
-            raise RuntimeError("Harvest contains zero jobs; review board coverage before publishing")
+            raise RuntimeError("Harvest contains zero US jobs; review board coverage before publishing")
         incoming_set = set(incoming)
         if len(incoming_set) != len(incoming):
             raise RuntimeError("Harvest contains duplicate normalized posting IDs")
@@ -617,7 +617,7 @@ def sync_sharded(db: str, source_project: str, batch_size: int) -> int:
                 connection.commit()
                 started.add(project)
 
-            cursor = source.execute("SELECT * FROM live_jobs ORDER BY job_id")
+            cursor = source.execute("SELECT * FROM live_jobs WHERE is_us = 1 ORDER BY job_id")
             while raw_rows := cursor.fetchmany(batch_size):
                 groups = {project: [] for project in ATS_PROJECTS}
                 for row in raw_rows:
@@ -743,7 +743,7 @@ def main() -> int:
             for k, v in public_cleanup.items():
                 cleanup[f"public_{k}"] = v
         total = inserted = duplicates = 0
-        cursor = source.execute("SELECT * FROM live_jobs ORDER BY job_id")
+        cursor = source.execute("SELECT * FROM live_jobs WHERE is_us = 1 ORDER BY job_id")
         while True:
             raw_rows = cursor.fetchmany(args.batch_size)
             if not raw_rows:
