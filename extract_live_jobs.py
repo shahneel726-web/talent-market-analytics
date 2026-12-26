@@ -2863,39 +2863,224 @@ async def extract_trakstar(http: AsyncHTTPClient, slug: str, full_content: bool)
     return (first_status or st or st_h), []
 
 
-async def extract_fountain(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
-    url = f"https://apply.fountain.com/{slug}"
-    status, html = await http.get_text(url)
-    if status != 200 or not html:
-        return status, []
-    company_name = slug.replace("-", " ").title()
-    extracted = []
+# Boards that page through slow HTML or small JSON pages get a longer per-board limit.
+# Each scraper stops at its own budget, a little under this limit, and keeps what it has.
+_PAGED_BOARD_PLATFORMS = frozenset({"avature", "fountain"})
+_PAGED_BOARD_TIMEOUT = 60.0
+_PAGED_BOARD_BUDGET = 50.0
+_AVATURE_MAX_PAGES = 40
+_AVATURE_JOB_TYPE_RE = re.compile(
+    r"^(?:professional|internship.*|intern|full[- ]?time|part[- ]?time|permanent|temporary|contract(?:or)?|"
+    r"graduate.*|student|apprentice(?:ship)?|experienced|entry level|regular|seasonal|on[- ]?site|hybrid|remote)$", re.I)
+_AVATURE_DETAIL_RE = re.compile(r'<a\b[^>]*\bhref="(https?://[^"]+/JobDetail/[^"/?#]+/(\d+))[^"]*"[^>]*>(.*?)</a>', re.S | re.I)
+_AVATURE_LABEL_RE = re.compile(
+    r'(?:field__label|__label|label)[^>]*>\s*(?:Work\s+)?(?:Job\s+)?Locations?\s*:?\s*</[^>]+>\s*<[^>]+>(.*?)</', re.S | re.I)
+_AVATURE_SUBTITLE_RE = re.compile(r'class="[^"]*__subtitle[^"]*"[^>]*>(.*?)</div>', re.S | re.I)
+_AVATURE_DATE_RE = re.compile(r'\b(\d{1,2}[-/ ](?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[-/ ,]+\d{4}|\d{4}-\d{2}-\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{1,2},? \d{4})\b', re.I)
+_AVATURE_NOISE_RE = re.compile(r'^(?:posted|req|job\s*(?:number|id|no)|ref|requisition|id\b|#)|^[\d#.,\s-]+$', re.I)
+
+
+def _avature_text(fragment: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", fragment or ""))).strip(" ,;|-")
+
+
+def _avature_search_url(slug_or_url: str) -> str:
+    raw = (slug_or_url or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        raw = f"https://{raw}"
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return ""
+    parts = [p for p in parsed.path.split("/") if p]
+    if "SearchJobs" in parts:
+        parts = parts[:parts.index("SearchJobs")]
+    locale = parts.pop(0) if parts and re.fullmatch(r"[a-z]{2}_[A-Z]{2}", parts[0]) else ""
+    section = parts[0] if parts else "careers"
+    return f"https://{host}" + (f"/{locale}" if locale else "") + f"/{section}/SearchJobs"
+
+
+def _avature_card_fields(card_html: str) -> Tuple[str, str]:
+    """Return (location, posted_raw) from one Avature search-result card."""
+    location = ""
+    m = _AVATURE_LABEL_RE.search(card_html)
+    if m:
+        location = _avature_text(m.group(1))
+    posted = ""
+    d = _AVATURE_DATE_RE.search(_avature_text(card_html))
+    if d:
+        posted = d.group(1)
+    if not location:
+        sub = _AVATURE_SUBTITLE_RE.search(card_html)
+        if sub:
+            pieces = [_avature_text(x).strip(" ,•|") for x in re.split(r"<br\s*/?>|</span>|•|\|", sub.group(1))]
+            keep = [x for x in pieces if x and not _AVATURE_NOISE_RE.search(x)
+                    and not _AVATURE_DATE_RE.search(x) and not _AVATURE_JOB_TYPE_RE.match(x)]
+            location = ", ".join(dict.fromkeys(keep))
+    return location[:300], posted
+
+
+async def extract_avature(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    search_url = _avature_search_url(slug)
+    if not search_url:
+        return 400, []
+    host = urlparse(search_url).hostname or ""
+    company_name = host.split(".")[0].replace("-", " ").title()
     now_iso = datetime.now(timezone.utc).isoformat()
-    ld_jobs = extract_jsonld_job_postings(html)
-    for j in ld_jobs:
-        title = j.get("title", "").strip()
-        loc_obj = j.get("jobLocation", {}).get("address", {}) if isinstance(j.get("jobLocation"), dict) else {}
-        loc = f"{loc_obj.get('addressLocality', '')}, {loc_obj.get('addressRegion', '')}".strip(", ")
-        u = j.get("url") or f"https://apply.fountain.com/{slug}"
-        date_p = j.get("datePosted") or ""
-        extracted.append({
-            "job_id": f"fountain_{slug}_{hash(title + u)}",
-            "platform": "fountain",
-            "company_name": company_name,
-            "company_slug": slug,
-            "title": title,
-            "location": loc,
-            "is_us": 1 if is_us_location(loc, extra_text=title) else 0,
-            "apply_url": u,
-            "department": "",
-            "office": "",
-            "employment_type": j.get("employmentType") or "",
-            "posted_at": parse_to_iso(date_p),
-            "updated_at": "",
-            "raw_timestamp": str(date_p),
-            "content": clean_html(j.get("description", "")) if full_content else "",
-            "extracted_at": now_iso,
-        })
+    extracted: List[Dict[str, Any]] = []
+    seen: set = set()
+    first_status = 0
+    offset = 0
+    deadline = time.monotonic() + _PAGED_BOARD_BUDGET
+    for page in range(_AVATURE_MAX_PAGES):
+        if page and time.monotonic() > deadline:
+            break
+        url = search_url if offset == 0 else f"{search_url}?jobOffset={offset}"
+        st, body = await http.get_text(url, max_retries=1)
+        if page == 0:
+            first_status = st
+        if st != 200 or not body:
+            break
+        links = list(_AVATURE_DETAIL_RE.finditer(body))
+        page_ids: List[str] = []
+        for i, m in enumerate(links):
+            jid = m.group(2)
+            if jid in seen or jid in page_ids:
+                continue
+            title = _avature_text(m.group(3))
+            if not title or title.lower() in ("apply", "apply now", "read more", "view job", "more"):
+                continue
+            nxt = next((l.start() for l in links[i + 1:] if l.group(2) != jid), len(body))
+            location, posted_raw = _avature_card_fields(body[m.end():nxt])
+            if re.search(r"\btest job\b|\bats[_ ]test\b|do not apply", title, re.I):
+                continue
+            page_ids.append(jid)
+            extracted.append({
+                "job_id": f"avature_{host}_{jid}",
+                "platform": "avature",
+                "company_name": company_name,
+                "company_slug": host,
+                "title": title,
+                "location": location,
+                "is_us": 1 if _is_us_job(location, extra_text=title) else 0,
+                "apply_url": html.unescape(m.group(1)),
+                "department": "",
+                "office": "",
+                "employment_type": "",
+                "posted_at": parse_to_iso(posted_raw) if posted_raw else "",
+                "updated_at": "",
+                "raw_timestamp": posted_raw,
+                "content": "",
+                "extracted_at": now_iso,
+            })
+        page_all = {m.group(2) for m in links}
+        if not page_all or page_all <= seen:
+            break
+        seen.update(page_all)
+        offset += len(page_all)
+    if not extracted:
+        return first_status, []
+    return 200, extracted
+
+
+_FOUNTAIN_BASE_URL = "https://web.fountain.com"
+_FOUNTAIN_PER_PAGE = 100
+_FOUNTAIN_MAX_PAGES = 20
+_FOUNTAIN_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_FOUNTAIN_COUNTRY_RE = re.compile(r"^[A-Za-z]{2}$")
+
+
+def _fountain_board_parts(slug_or_url: str) -> Tuple[str, str, str]:
+    """Return (account, brand, country) for a Fountain board slug or URL.
+
+    Boards now live at web.fountain.com/c/{account}[/{brand}[/{country}]]. The old
+    apply.fountain.com/{account} host no longer resolves, so its slug maps to the
+    same account on the new host.
+    """
+    raw = (slug_or_url or "").strip()
+    if raw.startswith(("http://", "https://")):
+        parts = [p for p in urlparse(raw).path.split("/") if p]
+        if parts and parts[0] == "c":
+            parts = parts[1:]
+    else:
+        parts = [p for p in raw.strip("/").split("/") if p]
+    account = parts[0] if parts else ""
+    brand = parts[1] if len(parts) > 1 else ""
+    country = parts[2] if len(parts) > 2 else ""
+    if not _FOUNTAIN_SLUG_RE.match(account):
+        return "", "", ""
+    if brand and not _FOUNTAIN_SLUG_RE.match(brand):
+        brand = ""
+    country = country.upper() if _FOUNTAIN_COUNTRY_RE.match(country) else ""
+    return account, brand, country
+
+
+async def extract_fountain(http: AsyncHTTPClient, slug: str, full_content: bool) -> Tuple[int, List[Dict[str, Any]]]:
+    account, brand, country = _fountain_board_parts(slug)
+    if not account:
+        return 400, []
+    board_path = f"/c/{quote(account, safe='')}"
+    if brand:
+        board_path += f"/{quote(brand, safe='')}"
+        if country:
+            board_path += f"/{country}"
+    # Job pages need a brand and country; single-brand accounts use the account slug.
+    page_prefix = f"{_FOUNTAIN_BASE_URL}/c/{quote(account, safe='')}/{quote(brand or account, safe='')}/{country or 'US'}"
+    company_name = (brand or account).replace("-", " ").replace("_", " ").title()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    extracted: List[Dict[str, Any]] = []
+    seen: set = set()
+    first_status = 0
+    deadline = time.monotonic() + _PAGED_BOARD_BUDGET
+    for page in range(1, _FOUNTAIN_MAX_PAGES + 1):
+        if page > 1 and time.monotonic() > deadline:
+            break
+        api = f"{_FOUNTAIN_BASE_URL}{board_path}.json?per_page={_FOUNTAIN_PER_PAGE}&page={page}"
+        st, data = await http.get_json(api, headers={"Accept": "application/json"})
+        if page == 1:
+            first_status = st
+        if st != 200 or not isinstance(data, dict):
+            break
+        openings = data.get("openings")
+        if not isinstance(openings, list) or not openings:
+            break
+        for o in openings:
+            if not isinstance(o, dict):
+                continue
+            oid = str(o.get("id") or "").strip()
+            to_param = str(o.get("to_param") or "").strip()
+            title = re.sub(r"\s+", " ", str(o.get("title") or "")).strip()
+            if not oid or not to_param or not title or oid in seen:
+                continue
+            seen.add(oid)
+            address = str(o.get("location_address") or "").strip()
+            loc_name = str(o.get("location_name") or "").strip()
+            loc = address or loc_name
+            state = str(o.get("location_state_code") or "").strip()
+            job_type = str(o.get("job_type") or "").strip()
+            extracted.append({
+                "job_id": f"fountain_{account}_{oid}",
+                "platform": "fountain",
+                "company_name": company_name,
+                "company_slug": account,
+                "title": title,
+                "location": loc,
+                "is_us": 1 if _is_us_job(loc, extra_text=f"{loc_name} {state}", country_code=country) else 0,
+                "apply_url": f"{page_prefix}/{quote(to_param, safe='')}",
+                "department": "",
+                "office": loc_name if address else "",
+                "employment_type": {"permanent": "Full-time", "temporary": "Temporary"}.get(job_type.lower(), job_type),
+                "posted_at": "",
+                "updated_at": "",
+                "raw_timestamp": "",
+                "content": "",
+                "extracted_at": now_iso,
+            })
+        pagination = data.get("pagination") if isinstance(data.get("pagination"), dict) else {}
+        if not pagination.get("next_page"):
+            break
+    if not extracted:
+        return first_status, []
     return 200, extracted
 
 
@@ -6376,6 +6561,7 @@ PLATFORM_HANDLERS = {
     "jazzhr": extract_jazzhr,
     "trakstar": extract_trakstar,
     "fountain": extract_fountain,
+    "avature": extract_avature,
     "icims": extract_icims,
     "taleo": extract_taleo,
     "oracle": extract_oracle_cloud,
@@ -6813,6 +6999,9 @@ async def fetch_jd_content_on_demand(
                         desc_html = detail.get("descriptionHtml") or ""
                         if len(desc_html) > 50:
                             return html.unescape(desc_html), meta
+
+        if platform == "fountain" or "fountain.com/c/" in url:
+            return "", meta
 
         fetch_url = url
         if "icims.com/" in fetch_url and "in_iframe=1" not in fetch_url:
@@ -7533,7 +7722,7 @@ def load_companies(input_path: str, default_platform: str) -> List[Tuple[str, st
                 board_url = (row.get("board_url") or "").strip()
                 if ats == "workday" and board_url:
                     slug = board_url
-                if ats in ("adp", "ukg", "dayforce", "icims", "successfactors", "sapsuccessfactor", "sapsuccessfactors", "taleo", "oracletaleo", "cornerstone", "oracle", "oraclecloud", "eightfold", "phenom") and board_url:
+                if ats in ("adp", "ukg", "dayforce", "icims", "successfactors", "sapsuccessfactor", "sapsuccessfactors", "taleo", "oracletaleo", "cornerstone", "oracle", "oraclecloud", "eightfold", "phenom", "fountain", "avature") and board_url:
                     slug = board_url
                 elif ats in _URL_ROUTED_PLATFORMS and board_url:
                     slug = board_url
@@ -7654,7 +7843,8 @@ async def run_extractor(
                 status_code, comp_jobs = 0, []
                 if handler:
                     try:
-                        board_timeout = 120.0 if platform in _SINGLE_SOURCE_PLATFORMS else 16.0
+                        board_timeout = 120.0 if platform in _SINGLE_SOURCE_PLATFORMS else (
+                            _PAGED_BOARD_TIMEOUT if platform in _PAGED_BOARD_PLATFORMS else 16.0)
                         res = await asyncio.wait_for(handler(http, slug, fetch_content), timeout=board_timeout)
                         if isinstance(res, tuple):
                             status_code, comp_jobs = res
